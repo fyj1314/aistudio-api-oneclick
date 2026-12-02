@@ -1,0 +1,597 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { poolApi } from '@/api/pool.ts'
+import { useAccountsStore } from '@/stores/accounts.ts'
+import { useToastStore } from '@/stores/toast.ts'
+import { usePolling } from '@/composables/usePolling.ts'
+import type {
+  ExtensionSyncStatus,
+  ModelQuotaCard,
+  PoolOverview,
+  QuotaResetUpdate,
+} from '@/types/pool.ts'
+import Button from '@/components/ui/Button.vue'
+import Modal from '@/components/ui/Modal.vue'
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Users,
+} from 'lucide-vue-next'
+
+const router = useRouter()
+const accountsStore = useAccountsStore()
+const toast = useToastStore()
+
+const overview = ref<PoolOverview | null>(null)
+const extStatus = ref<ExtensionSyncStatus | null>(null)
+const modelCards = ref<ModelQuotaCard[]>([])
+const loading = ref(false)
+const chatOnly = ref(true)
+const onlyAvailable = ref(false)
+const searchQuery = ref('')
+
+const detailModel = ref<ModelQuotaCard | null>(null)
+const resetModalOpen = ref(false)
+const resetForm = ref<QuotaResetUpdate>({ timezone: 'Asia/Shanghai', hour: 16, minute: 0 })
+const savingReset = ref(false)
+
+const TIMEZONE_OPTIONS = [
+  { value: 'Asia/Shanghai', label: '北京时间 (Asia/Shanghai)' },
+  { value: 'America/Los_Angeles', label: '美西时间 (America/Los_Angeles)' },
+  { value: 'UTC', label: 'UTC' },
+]
+
+const poolStats = computed(() => {
+  const p = overview.value?.pool
+  return {
+    total: p?.total ?? accountsStore.accountRows.length,
+    available: p?.available ?? 0,
+    cooling: p?.cooling ?? 0,
+    expired: p?.session_expired ?? 0,
+  }
+})
+
+const resetCountdown = computed(() => {
+  const secs = overview.value?.quota_reset?.seconds_remaining ?? 0
+  const h = Math.floor(secs / 3600)
+  const m = Math.floor((secs % 3600) / 60)
+  const s = secs % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+})
+
+const filteredModels = computed(() => {
+  const kw = searchQuery.value.trim().toLowerCase()
+  return modelCards.value.filter((m) => {
+    if (onlyAvailable.value && (m.status === 'locked' || m.status === 'unavailable' || m.remaining_requests <= 0)) {
+      return false
+    }
+    if (!kw) return true
+    return m.id.toLowerCase().includes(kw) || m.displayName.toLowerCase().includes(kw)
+  })
+})
+
+const totalRemainingAll = computed(() =>
+  modelCards.value.reduce((acc, m) => acc + (m.remaining_requests || 0), 0),
+)
+
+const availableModelsCount = computed(() =>
+  modelCards.value.filter((m) => m.status === 'available' || m.status === 'low').length,
+)
+
+async function loadData() {
+  loading.value = true
+  try {
+    const [ov, quotas, ext] = await Promise.all([
+      poolApi.overview().catch(() => null),
+      poolApi.modelQuotas(chatOnly.value).catch(() => null),
+      poolApi.extensionStatus().catch(() => null),
+    ])
+    if (ov) overview.value = ov
+    if (quotas) modelCards.value = quotas.models || []
+    if (ext) extStatus.value = ext
+    await accountsStore.fetchAll().catch(() => {})
+  } finally {
+    loading.value = false
+  }
+}
+
+async function toggleChatOnly(next: boolean) {
+  chatOnly.value = next
+  await loadData()
+}
+
+function progressBarClass(card: ModelQuotaCard) {
+  if (card.status === 'locked' || card.status === 'unavailable') return 'bg-slate-300 dark:bg-slate-700'
+  if (card.status === 'cooling' || card.remain_pct <= 0) return 'bg-rose-500'
+  if (card.remain_pct <= 20) return 'bg-amber-400'
+  if (card.remain_pct <= 50) return 'bg-sky-500'
+  return 'bg-gradient-to-r from-brand-500 to-sky-500'
+}
+
+function statusPill(card: ModelQuotaCard) {
+  if (card.status === 'locked') {
+    const tiers = card.required_tiers?.length ? card.required_tiers.join('/') : '付费'
+    return { label: `需 ${tiers}`, cls: 'bg-slate-100 text-slate-600 border-slate-200' }
+  }
+  if (card.status === 'unavailable') {
+    return { label: '无可用号', cls: 'bg-slate-100 text-slate-500 border-slate-200' }
+  }
+  if (card.status === 'cooling') {
+    return { label: '冷却/耗尽', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
+  }
+  if (card.status === 'low') {
+    return { label: '余量偏低', cls: 'bg-amber-50 text-amber-700 border-amber-200' }
+  }
+  return { label: '可用', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+}
+
+async function copyText(text: string, hint = '已复制') {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast.success(`${hint}: ${text}`)
+  } catch {
+    toast.error('复制失败，请手动选择')
+  }
+}
+
+function openResetModal() {
+  const info = overview.value?.quota_reset
+  resetForm.value = {
+    timezone: info?.timezone || 'Asia/Shanghai',
+    hour: info?.hour ?? 16,
+    minute: info?.minute ?? 0,
+  }
+  resetModalOpen.value = true
+}
+
+async function saveResetConfig() {
+  savingReset.value = true
+  try {
+    const res = await poolApi.updateQuotaReset(resetForm.value)
+    toast.success(`额度重置时刻已更新为 ${res.local_time}`)
+    resetModalOpen.value = false
+    await loadData()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存失败')
+  } finally {
+    savingReset.value = false
+  }
+}
+
+async function markVerified(accountId: string) {
+  try {
+    await poolApi.markAccountVerified(accountId)
+    toast.success('已恢复该账号')
+    await loadData()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '操作失败')
+  }
+}
+
+function openVerifyPage(url: string) {
+  window.open(url || 'https://aistudio.google.com/', '_blank', 'noopener')
+}
+
+const apiOrigin = computed(() =>
+  typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080',
+)
+
+onMounted(loadData)
+usePolling(loadData, 15000)
+</script>
+
+<template>
+  <div class="space-y-5">
+    <!-- 顶部简洁状态条 -->
+    <div class="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-2xs">
+      <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+        <div>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <h2 class="text-lg sm:text-xl font-bold tracking-tight text-slate-900">
+              可用模型额度总览
+            </h2>
+            <span class="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+              {{ availableModelsCount }} 个模型可用
+            </span>
+            <span
+              v-if="extStatus"
+              class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium cursor-pointer"
+              :class="extStatus.connected
+                ? 'border-brand-200 bg-brand-50 text-brand-700'
+                : 'border-amber-200 bg-amber-50 text-amber-700'"
+              @click="router.push('/cookies')"
+            >
+              <KeyRound class="w-3 h-3" />
+              {{ extStatus.connected ? '扩展已连接' : '扩展未连接' }}
+            </span>
+          </div>
+          <p class="mt-1 text-xs text-slate-500">
+            按当前号池全部启用账号汇总今日剩余请求次数；上方进度条展示剩余占比，下方显示剩余 / 总额度次数。
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs">
+            <Clock class="w-3.5 h-3.5 text-brand-600 shrink-0" />
+            <span class="text-slate-500">重置倒计时</span>
+            <span class="font-mono font-bold text-slate-900">{{ resetCountdown }}</span>
+            <button
+              type="button"
+              class="text-[11px] font-medium text-brand-600 hover:text-brand-700 cursor-pointer ml-1"
+              @click="openResetModal"
+            >
+              设置
+            </button>
+          </div>
+          <Button variant="outline" size="md" :loading="loading" @click="loadData">
+            <RefreshCw class="w-4 h-4" />
+            <span>刷新额度</span>
+          </Button>
+        </div>
+      </div>
+
+      <!-- 4 个精简指标条 -->
+      <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <button
+          type="button"
+          class="text-left rounded-xl border border-slate-200/80 bg-slate-50/70 hover:bg-slate-100/70 px-3.5 py-2.5 transition-colors cursor-pointer"
+          @click="router.push('/accounts')"
+        >
+          <div class="flex items-center gap-1.5 text-[11px] text-slate-500">
+            <Users class="w-3.5 h-3.5 text-brand-600" />
+            <span>号池可用账号</span>
+          </div>
+          <div class="mt-1 text-lg font-bold font-mono text-slate-900">
+            {{ poolStats.available }} <span class="text-xs font-normal text-slate-400">/ {{ poolStats.total }}</span>
+          </div>
+        </button>
+
+        <div class="rounded-xl border border-emerald-200/70 bg-emerald-50/50 px-3.5 py-2.5">
+          <div class="flex items-center gap-1.5 text-[11px] text-emerald-700">
+            <Sparkles class="w-3.5 h-3.5" />
+            <span>可调度模型总余次</span>
+          </div>
+          <div class="mt-1 text-lg font-bold font-mono text-emerald-700">
+            {{ totalRemainingAll.toLocaleString() }}
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-amber-200/70 bg-amber-50/50 px-3.5 py-2.5">
+          <div class="flex items-center gap-1.5 text-[11px] text-amber-700">
+            <Activity class="w-3.5 h-3.5" />
+            <span>429 冷却中账号</span>
+          </div>
+          <div class="mt-1 text-lg font-bold font-mono text-amber-700">
+            {{ poolStats.cooling }}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="text-left rounded-xl border border-rose-200/70 bg-rose-50/50 hover:bg-rose-50 px-3.5 py-2.5 transition-colors cursor-pointer"
+          @click="router.push('/cookies')"
+        >
+          <div class="flex items-center gap-1.5 text-[11px] text-rose-700">
+            <KeyRound class="w-3.5 h-3.5" />
+            <span>会话失效账号</span>
+          </div>
+          <div class="mt-1 text-lg font-bold font-mono text-rose-700">
+            {{ poolStats.expired }}
+          </div>
+        </button>
+      </div>
+    </div>
+
+    <!-- 账号需要验证提示 -->
+    <div
+      v-if="overview?.verification && overview.verification.count > 0"
+      class="rounded-2xl border border-amber-300 bg-amber-50/90 p-4 shadow-2xs"
+    >
+      <div class="flex items-start gap-2.5">
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+        <div class="min-w-0 flex-1 space-y-2">
+          <div class="text-sm font-semibold text-amber-900">
+            {{ overview.verification.count }} 个账号需要完成 Google 身份验证
+          </div>
+          <div class="space-y-1.5">
+            <div
+              v-for="acc in overview.verification.accounts"
+              :key="acc.id"
+              class="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-white/90 px-3 py-2 text-xs"
+            >
+              <span class="font-medium text-slate-800">{{ acc.email || acc.name }}</span>
+              <span class="text-slate-400 font-mono">u/{{ acc.auth_user }}</span>
+              <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">{{ acc.tier }}</span>
+              <div class="ml-auto flex items-center gap-1.5">
+                <Button variant="outline" size="sm" @click="openVerifyPage(acc.verify_url)">
+                  <ExternalLink class="h-3 w-3" /><span>打开验证页</span>
+                </Button>
+                <Button variant="primary" size="sm" @click="markVerified(acc.id)">
+                  <CheckCircle2 class="h-3 w-3" /><span>已完成验证</span>
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 筛选工具栏 -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative">
+          <Search class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            v-model="searchQuery"
+            type="text"
+            placeholder="搜索模型（如 3.8 / flash / pro / argon）"
+            class="w-64 rounded-xl border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs font-mono outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+          >
+        </div>
+
+        <div class="inline-flex rounded-xl bg-white border border-slate-200 p-0.5 text-xs">
+          <button
+            type="button"
+            class="px-3 py-1 rounded-lg transition-colors cursor-pointer"
+            :class="chatOnly ? 'bg-brand-600 text-white font-semibold' : 'text-slate-600 hover:text-slate-900'"
+            @click="toggleChatOnly(true)"
+          >
+            对话模型
+          </button>
+          <button
+            type="button"
+            class="px-3 py-1 rounded-lg transition-colors cursor-pointer"
+            :class="!chatOnly ? 'bg-brand-600 text-white font-semibold' : 'text-slate-600 hover:text-slate-900'"
+            @click="toggleChatOnly(false)"
+          >
+            全部模型
+          </button>
+        </div>
+
+        <label class="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600 cursor-pointer">
+          <input v-model="onlyAvailable" type="checkbox" class="h-3.5 w-3.5 accent-brand-600">
+          <span>只看当前有余量</span>
+        </label>
+      </div>
+
+      <div class="text-xs text-slate-500">
+        共 <b class="font-mono text-slate-800">{{ filteredModels.length }}</b> 个模型
+      </div>
+    </div>
+
+    <!-- 空状态引导 -->
+    <div
+      v-if="poolStats.total === 0"
+      class="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-3"
+    >
+      <div class="text-sm font-semibold text-slate-800">号池里还没有账号</div>
+      <p class="text-xs text-slate-500">前往「账号与号池」点击「一键导入所有 Cookie」，即可立刻显示每个可用模型的剩余额度。</p>
+      <Button variant="primary" size="md" @click="router.push('/accounts')">
+        前往导入账号
+      </Button>
+    </div>
+
+    <!-- 所有可用模型额度卡片网格（上面进度条，下面显示次数） -->
+    <div
+      v-else-if="filteredModels.length"
+      class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4"
+    >
+      <div
+        v-for="card in filteredModels"
+        :key="card.id"
+        class="group rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs hover:shadow-md hover:border-brand-200 transition-all flex flex-col justify-between gap-3"
+      >
+        <!-- 模型名 + 状态徽标 -->
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <button
+              type="button"
+              class="text-left font-mono text-sm font-bold text-slate-900 hover:text-brand-600 truncate block max-w-full cursor-pointer"
+              :title="`点击复制模型名: ${card.id}`"
+              @click="copyText(card.id, '已复制模型名')"
+            >
+              {{ card.id }}
+            </button>
+            <div class="text-[11px] text-slate-400 truncate mt-0.5">
+              {{ card.displayName }}
+            </div>
+          </div>
+          <span
+            class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+            :class="statusPill(card).cls"
+          >
+            {{ statusPill(card).label }}
+          </span>
+        </div>
+
+        <!-- 核心：上面是进度条，下面是次数 -->
+        <div class="space-y-2">
+          <div class="flex items-center gap-2">
+            <div class="h-2.5 flex-1 rounded-full bg-slate-100 overflow-hidden">
+              <div
+                class="h-full rounded-full transition-all duration-500"
+                :class="progressBarClass(card)"
+                :style="{ width: `${card.status === 'locked' || card.status === 'unavailable' ? 0 : Math.max(card.remaining_requests > 0 ? 3 : 0, Math.round(card.remain_pct))}%` }"
+              />
+            </div>
+            <span class="font-mono text-[11px] font-semibold text-slate-600 w-10 text-right">
+              {{ card.status === 'locked' ? '-' : `${Math.round(card.remain_pct)}%` }}
+            </span>
+          </div>
+
+          <div class="flex items-baseline justify-between gap-2 text-xs">
+            <div class="font-mono">
+              <span class="text-slate-500">剩余 </span>
+              <span
+                class="text-base font-bold"
+                :class="card.remaining_requests > 0 ? 'text-slate-900' : 'text-rose-600'"
+              >{{ card.remaining_requests }}</span>
+              <span class="text-slate-400"> / {{ card.total_quota }} 次</span>
+            </div>
+            <div class="text-[11px] text-slate-400 font-mono shrink-0">
+              已用 {{ card.used_requests }} · {{ card.available_accounts }}/{{ card.eligible_accounts }} 号
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部变体快捷复制 & 分账号详情 -->
+        <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-1.5">
+          <div class="flex flex-wrap items-center gap-1">
+            <button
+              v-for="v in card.variants"
+              :key="v"
+              type="button"
+              class="rounded-md bg-slate-50 hover:bg-brand-50 hover:text-brand-700 border border-slate-200/70 px-1.5 py-0.5 text-[10px] font-mono text-slate-600 transition-colors cursor-pointer"
+              :title="`复制 ${v}`"
+              @click="copyText(v, '已复制模型变体')"
+            >
+              {{ v.replace(card.id + '-', '') }}
+            </button>
+          </div>
+          <button
+            v-if="card.accounts.length"
+            type="button"
+            class="text-[11px] font-medium text-brand-600 hover:text-brand-700 shrink-0 cursor-pointer"
+            @click="detailModel = card"
+          >
+            明细
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-else
+      class="rounded-2xl border border-dashed border-slate-200 bg-white p-8 text-center text-xs text-slate-400"
+    >
+      没有匹配「{{ searchQuery }}」的模型，试试清空筛选条件或切换到「全部模型」。
+    </div>
+
+    <!-- 底部精简接入地址条 -->
+    <div class="rounded-2xl border border-slate-200/80 bg-white px-4 py-3 shadow-2xs flex flex-wrap items-center justify-between gap-3 text-xs">
+      <div class="flex flex-wrap items-center gap-4">
+        <div class="flex items-center gap-1.5">
+          <span class="font-semibold text-slate-700">OpenAI Base URL:</span>
+          <code class="rounded bg-slate-100 px-2 py-0.5 font-mono text-slate-800">{{ apiOrigin }}/v1</code>
+          <button
+            type="button"
+            class="text-slate-400 hover:text-brand-600 cursor-pointer"
+            title="复制 OpenAI 地址"
+            @click="copyText(`${apiOrigin}/v1`, '已复制 OpenAI 地址')"
+          >
+            <Copy class="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <span class="font-semibold text-slate-700">Gemini Base URL:</span>
+          <code class="rounded bg-slate-100 px-2 py-0.5 font-mono text-slate-800">{{ apiOrigin }}</code>
+          <button
+            type="button"
+            class="text-slate-400 hover:text-brand-600 cursor-pointer"
+            title="复制 Gemini 地址"
+            @click="copyText(apiOrigin, '已复制 Gemini 地址')"
+          >
+            <Copy class="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="text-[11px] font-medium text-brand-600 hover:text-brand-700 cursor-pointer"
+        @click="router.push('/settings')"
+      >
+        管理 API Key 与网关设置 →
+      </button>
+    </div>
+
+    <!-- 单模型分账号明细弹窗 -->
+    <Modal
+      :model-value="Boolean(detailModel)"
+      max-width="lg"
+      :title="detailModel ? `${detailModel.id} · 各账号剩余额度` : ''"
+      @update:model-value="!$event && (detailModel = null)"
+    >
+      <div v-if="detailModel" class="space-y-2 max-h-[60vh] overflow-y-auto">
+        <div
+          v-for="acc in detailModel.accounts"
+          :key="acc.id"
+          class="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs"
+        >
+          <div class="min-w-0">
+            <div class="font-medium text-slate-800 truncate">{{ acc.email }}</div>
+            <div class="text-[11px] text-slate-400 font-mono">u/{{ acc.auth_user }} · {{ acc.tier }}</div>
+          </div>
+          <div class="flex items-center gap-3 shrink-0">
+            <div class="w-28 h-2 rounded-full bg-slate-200 overflow-hidden">
+              <div
+                class="h-full rounded-full"
+                :class="acc.cooldown > 0 ? 'bg-rose-500' : 'bg-emerald-500'"
+                :style="{ width: `${Math.round((acc.remaining / Math.max(1, acc.quota)) * 100)}%` }"
+              />
+            </div>
+            <span class="font-mono font-semibold text-slate-800 w-24 text-right">
+              {{ acc.remaining }} / {{ acc.quota }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </Modal>
+
+    <!-- 额度重置时间弹窗 -->
+    <Modal
+      :model-value="resetModalOpen"
+      max-width="sm"
+      title="设置每日额度刷新时刻"
+      @update:model-value="resetModalOpen = $event"
+    >
+      <div class="space-y-3 text-xs">
+        <div>
+          <label class="block font-medium text-slate-700 mb-1">时区</label>
+          <select
+            v-model="resetForm.timezone"
+            class="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 outline-none focus:border-brand-500"
+          >
+            <option v-for="tz in TIMEZONE_OPTIONS" :key="tz.value" :value="tz.value">
+              {{ tz.label }}
+            </option>
+          </select>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">小时 (0-23)</label>
+            <input
+              v-model.number="resetForm.hour"
+              type="number"
+              min="0"
+              max="23"
+              class="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono outline-none focus:border-brand-500"
+            >
+          </div>
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">分钟 (0-59)</label>
+            <input
+              v-model.number="resetForm.minute"
+              type="number"
+              min="0"
+              max="59"
+              class="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono outline-none focus:border-brand-500"
+            >
+          </div>
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <Button variant="outline" size="sm" @click="resetModalOpen = false">取消</Button>
+          <Button variant="primary" size="sm" :loading="savingReset" @click="saveResetConfig">保存</Button>
+        </div>
+      </div>
+    </Modal>
+  </div>
+</template>

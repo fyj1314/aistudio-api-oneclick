@@ -1,0 +1,302 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import { poolApi } from '@/api/pool.ts'
+import { systemApi } from '@/api/system.ts'
+import { useToastStore } from '@/stores/toast.ts'
+import type { EnhancementsConfig, LiveModel } from '@/types/pool.ts'
+import type { SystemConfig } from '@/types/system.ts'
+import ApiKeyManagerCard from '@/components/settings/ApiKeyManagerCard.vue'
+import LogConfigCard from '@/components/settings/LogConfigCard.vue'
+import NetworkAccessCard from '@/components/settings/NetworkAccessCard.vue'
+import VisualConfigEditor from '@/components/config/VisualConfigEditor.vue'
+import QuickApiExamples from '@/components/dashboard/QuickApiExamples.vue'
+import Button from '@/components/ui/Button.vue'
+import {
+  AlertCircle,
+  CheckCircle2,
+  Cpu,
+  Globe,
+  Key,
+  Layers,
+  Lock,
+  RefreshCw,
+  Save,
+  Server,
+  Sliders,
+  Wand2,
+} from 'lucide-vue-next'
+
+const toast = useToastStore()
+const activeTab = ref<'access' | 'enhancements' | 'advanced'>('access')
+
+const config = ref<SystemConfig | null>(null)
+const enh = ref<EnhancementsConfig | null>(null)
+const savingEnh = ref(false)
+const liveModels = ref<LiveModel[]>([])
+const liveLoading = ref(false)
+const liveChatOnly = ref(true)
+
+async function loadConfig() {
+  try {
+    config.value = await systemApi.getConfig()
+  } catch (err: unknown) {
+    toast.error(err instanceof Error ? err.message : '获取系统配置失败')
+  }
+}
+
+async function loadEnhancements() {
+  try {
+    const res = await poolApi.enhancements()
+    enh.value = res.enhancements
+  } catch {
+    // ignore
+  }
+}
+
+async function saveEnhancements() {
+  if (!enh.value) return
+  savingEnh.value = true
+  try {
+    const res = await poolApi.updateEnhancements({
+      anti_truncation: { ...enh.value.anti_truncation },
+      fake_stream: { ...enh.value.fake_stream },
+    })
+    enh.value = res.enhancements
+    toast.success('网关增强配置已保存并热重载')
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存失败')
+  } finally {
+    savingEnh.value = false
+  }
+}
+
+async function loadLiveModels(probe = false) {
+  liveLoading.value = true
+  try {
+    const res = await poolApi.liveModels(probe)
+    liveModels.value = res.models
+    toast.success(`已拉取 ${res.count} 个模型（${Math.round(res.elapsed_ms)}ms）`)
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '拉取失败')
+  } finally {
+    liveLoading.value = false
+  }
+}
+
+onMounted(() => {
+  void loadConfig()
+  void loadEnhancements()
+  void loadLiveModels(false)
+})
+</script>
+
+<template>
+  <div class="space-y-5">
+    <!-- 分类页签 -->
+    <div class="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-2xs flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+          :class="activeTab === 'access' ? 'bg-brand-600 text-white shadow-2xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'"
+          @click="activeTab = 'access'"
+        >
+          <Key class="w-3.5 h-3.5" />
+          <span>API 密钥与客户端接入</span>
+        </button>
+
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+          :class="activeTab === 'enhancements' ? 'bg-brand-600 text-white shadow-2xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'"
+          @click="activeTab = 'enhancements'"
+        >
+          <Wand2 class="w-3.5 h-3.5" />
+          <span>网关增强与模型探测</span>
+        </button>
+
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+          :class="activeTab === 'advanced' ? 'bg-brand-600 text-white shadow-2xs' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'"
+          @click="activeTab = 'advanced'"
+        >
+          <Sliders class="w-3.5 h-3.5" />
+          <span>运行状态与规则配置</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 分页 1：API 密钥与客户端接入 -->
+    <div v-show="activeTab === 'access'" class="space-y-5">
+      <ApiKeyManagerCard />
+      <NetworkAccessCard />
+      <QuickApiExamples />
+    </div>
+
+    <!-- 分页 2：网关增强与模型探测 -->
+    <div v-show="activeTab === 'enhancements'" class="space-y-5">
+      <div v-if="enh" class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-2xs space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Wand2 class="w-4 h-4 text-brand-600" />
+            <h3 class="text-sm font-semibold text-slate-900">输出增强（抗截断 / 假流式）</h3>
+          </div>
+          <Button variant="primary" size="sm" :loading="savingEnh" @click="saveEnhancements">
+            <Save class="w-3.5 h-3.5" /><span>保存增强配置</span>
+          </Button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2">
+            <label class="flex items-center justify-between font-semibold text-slate-800 cursor-pointer">
+              <span>抗截断模式（-抗截断）</span>
+              <input v-model="enh.anti_truncation.enabled" type="checkbox" class="h-4 w-4 accent-brand-600">
+            </label>
+            <p class="text-[11px] text-slate-500">
+              将正文包装进函数调用参数中一次性完整输出，适合长文与角色卡输出。
+            </p>
+            <label class="flex items-center gap-2 text-slate-600 cursor-pointer">
+              <input v-model="enh.anti_truncation.ignore_client_max_tokens" type="checkbox" class="h-3.5 w-3.5 accent-brand-600">
+              <span>忽略客户端较小的 max_tokens 限制</span>
+            </label>
+          </div>
+
+          <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2">
+            <label class="flex items-center justify-between font-semibold text-slate-800 cursor-pointer">
+              <span>假流式模式（-假流式）</span>
+              <input v-model="enh.fake_stream.enabled" type="checkbox" class="h-4 w-4 accent-brand-600">
+            </label>
+            <p class="text-[11px] text-slate-500">
+              上游走非流式完整取回后由本机切片按 SSE 推送，在网络抖动时更稳定。
+            </p>
+            <div class="flex items-center gap-3 text-slate-600">
+              <label class="flex items-center gap-1">
+                <span>每次</span>
+                <input v-model.number="enh.fake_stream.chunk_chars" type="number" min="1" max="200" class="w-14 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-right font-mono">
+                <span>字</span>
+              </label>
+              <label class="flex items-center gap-1">
+                <span>间隔</span>
+                <input v-model.number="enh.fake_stream.chunk_delay_ms" type="number" min="0" max="500" class="w-14 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-right font-mono">
+                <span>ms</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-2xs space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Layers class="w-4 h-4 text-brand-600" />
+            <h3 class="text-sm font-semibold text-slate-900">实时上游模型探测</h3>
+          </div>
+          <div class="flex items-center gap-2">
+            <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+              <input v-model="liveChatOnly" type="checkbox" class="h-3.5 w-3.5 accent-brand-600">
+              <span>只看对话模型</span>
+            </label>
+            <Button variant="outline" size="sm" :loading="liveLoading" @click="loadLiveModels(false)">
+              <RefreshCw class="w-3.5 h-3.5" /><span>刷新列表</span>
+            </Button>
+            <Button variant="primary" size="sm" :loading="liveLoading" @click="loadLiveModels(true)">
+              <span>逐个探活</span>
+            </Button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto rounded-xl border border-slate-200">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-50 text-slate-500 border-b border-slate-100">
+              <tr>
+                <th class="px-3 py-2 font-medium">模型 ID</th>
+                <th class="px-3 py-2 font-medium">名称</th>
+                <th class="px-3 py-2 font-medium">上下文</th>
+                <th class="px-3 py-2 font-medium">探活</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 font-mono text-[11px]">
+              <tr
+                v-for="m in (liveChatOnly ? liveModels.filter(x => x.chat) : liveModels)"
+                :key="m.id"
+                class="hover:bg-slate-50/70"
+              >
+                <td class="px-3 py-2 font-semibold text-slate-800">{{ m.id }}</td>
+                <td class="px-3 py-2 font-sans text-slate-600">{{ m.displayName }}</td>
+                <td class="px-3 py-2 text-slate-500">{{ m.input_limit?.toLocaleString() || '-' }} / {{ m.output_limit?.toLocaleString() || '-' }}</td>
+                <td class="px-3 py-2">
+                  <span v-if="m.probe === 'ok'" class="text-emerald-600 font-semibold">可用</span>
+                  <span v-else-if="m.probe" class="text-rose-600">{{ m.probe }}</span>
+                  <span v-else class="text-slate-400">-</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 分页 3：运行状态与规则配置 -->
+    <div v-show="activeTab === 'advanced'" class="space-y-5">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-2xs">
+          <div class="flex items-center gap-2 text-xs font-semibold text-slate-500 mb-1.5">
+            <Server class="w-4 h-4 text-blue-600" />
+            <span>服务端口与签名器</span>
+          </div>
+          <div class="text-base font-bold text-slate-900 font-mono">:{{ config?.port || 8080 }}</div>
+          <div class="text-[11px] mt-1" :class="config?.signer_ready ? 'text-emerald-600' : 'text-amber-600'">
+            WAA 本地 IPC: {{ config?.signer_ready ? '已就绪' : '未编译' }}
+          </div>
+        </div>
+
+        <div class="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-2xs">
+          <div class="flex items-center gap-2 text-xs font-semibold text-slate-500 mb-1.5">
+            <Cpu class="w-4 h-4 text-emerald-600" />
+            <span>日志输出级别</span>
+          </div>
+          <div class="text-base font-bold text-slate-900 font-mono">{{ config?.log_level || 'INFO' }}</div>
+          <div class="text-[11px] text-slate-400 mt-1">
+            报文转储: {{ config?.dump_to_file ? '已启用' : '未启用' }}
+          </div>
+        </div>
+
+        <div class="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-2xs">
+          <div class="flex items-center gap-2 text-xs font-semibold text-slate-500 mb-1.5">
+            <Globe class="w-4 h-4 text-amber-600" />
+            <span>网络代理状态</span>
+          </div>
+          <div class="text-base font-bold text-slate-900">
+            <span v-if="config?.proxy_configured" class="text-emerald-600 flex items-center gap-1">
+              <CheckCircle2 class="w-4 h-4" /> 已配置代理
+            </span>
+            <span v-else class="text-slate-500 text-sm">直连（系统网络）</span>
+          </div>
+          <div class="text-[11px] text-slate-400 mt-1">支持 HTTP / SOCKS5</div>
+        </div>
+
+        <div class="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-2xs">
+          <div class="flex items-center gap-2 text-xs font-semibold text-slate-500 mb-1.5">
+            <Lock class="w-4 h-4 text-rose-600" />
+            <span>控制台鉴权</span>
+          </div>
+          <div class="text-base font-bold">
+            <span v-if="config?.auth_enabled" class="text-emerald-600 flex items-center gap-1">
+              <CheckCircle2 class="w-4 h-4" /> 已启用
+            </span>
+            <span v-else class="text-amber-600 flex items-center gap-1">
+              <AlertCircle class="w-4 h-4" /> 本地免密模式
+            </span>
+          </div>
+          <div class="text-[11px] text-slate-400 mt-1">
+            {{ config?.auth_enabled ? '受 AISTUDIO_WEB_PASSWORD 保护' : '公网部署请设置密码' }}
+          </div>
+        </div>
+      </div>
+
+      <LogConfigCard v-if="config" :initial-config="config" @saved="loadConfig" />
+      <VisualConfigEditor v-if="config" :initial-yaml="config.yaml_content" @saved="loadConfig" />
+    </div>
+  </div>
+</template>

@@ -1,0 +1,26 @@
+本仓库基于 DeconstructedCube/aistudio-api 二次开发，遵循上游 README 声明的
+MIT License。完整许可文本见 LICENSE。
+
+This repository is a derivative work of DeconstructedCube/aistudio-api,
+distributed under the MIT License declared by the upstream project.
+See LICENSE for the full text.
+
+上游 / Upstream
+  https://github.com/DeconstructedCube/aistudio-api
+  Copyright (c) 2026 DeconstructedCube
+
+本仓库修改与新增部分 / Modifications in this repository
+  Copyright (c) 2026 sitingge
+
+说明 / Notes
+  1. 上游仓库的 README 与徽章声明为 MIT，但仓库内未提交 LICENSE 文件；
+     本仓库的 LICENSE 按标准 MIT 文本还原，并把上游版权声明一并保留，
+     未附加任何额外限制。
+     The upstream repository declares MIT in its README and badge but ships
+     no LICENSE file. The LICENSE here is the standard MIT text with the
+     upstream copyright notice preserved; no extra terms were added.
+  2. 第三方组件与参考实现的致谢（waa-signer 等）见 README 的
+     「借物表与致谢」一节，各自仍受其原始许可约束。
+     Third-party components and reference implementations are credited in
+     the README "Credits & Acknowledgments" section and remain under their
+     own licenses.

@@ -1,0 +1,410 @@
+export interface PoolSummary {
+  total: number
+  enabled: number
+  disabled: number
+  available: number
+  cooling: number
+  session_expired: number
+  network_hold: number
+}
+
+export interface QuotaResetInfo {
+  timezone: string
+  hour: number
+  minute: number
+  local_time: string
+  timezone_offset?: string
+  next_reset_at?: string
+  next_reset_beijing?: string
+  seconds_remaining: number
+  quota_date_key: string
+}
+
+export interface NetworkPolicy {
+  same_account_retries: number
+  retry_backoff_seconds: number
+  rotate_after: number
+  avoid_seconds: number
+}
+
+export interface ProtocolInfo {
+  base_url: string
+  example_path: string
+  auth_headers: string[]
+}
+
+export interface PoolOverview {
+  pool: PoolSummary
+  quota_reset: QuotaResetInfo
+  network_policy: NetworkPolicy
+  models_cooling: Record<string, number>
+  verification?: VerificationInfo
+  protocols: {
+    google: ProtocolInfo
+    openai: ProtocolInfo
+  }
+  server_time: number
+}
+
+export interface PoolImportWarning {
+  index: number
+  missing: string[]
+  recommended: string[]
+  message: string
+}
+
+export interface PoolImportResult {
+  ok: boolean
+  created?: { id: string; name: string; index: number; verdict?: string; verdict_note?: string }[]
+  imported_count: number
+  failed_count: number
+  total_blocks: number
+  accounts: Array<{ id: string; name: string; index: number }>
+  failed: Array<{ index: number; reason: string }>
+  warnings?: PoolImportWarning[]
+  warning_count?: number
+  pairing_note?: string
+}
+
+export interface PoolBulkResult {
+  ok: boolean
+  action: string
+  affected: number
+  account_ids: string[]
+}
+
+export interface QuotaResetUpdate {
+  timezone?: string
+  hour?: number
+  minute?: number
+}
+
+export interface AntiTruncationConfig {
+  enabled: boolean
+  mode: 'tool' | 'text'
+  tool_name: string
+  max_rounds: number
+  continue_prompt: string
+  ignore_client_max_tokens: boolean
+}
+
+export interface FakeStreamConfig {
+  enabled: boolean
+  chunk_chars: number
+  chunk_delay_ms: number
+}
+
+export interface EnhancementsConfig {
+  anti_truncation: AntiTruncationConfig
+  fake_stream: FakeStreamConfig
+}
+
+export interface ModelAliasesConfig {
+  enabled: boolean
+  fallback: string
+  mapping: Record<string, string>
+}
+
+export interface PoolEnhancementsResponse {
+  enhancements: EnhancementsConfig
+  model_aliases: ModelAliasesConfig
+}
+
+export interface CookieKeepaliveRow {
+  id: string
+  email: string | null
+  auth_user: string
+  enabled: boolean
+  needs_verification: boolean
+  age_minutes: number | null
+  ok?: boolean
+  changed?: boolean
+  status?: number | null
+  error?: string | null
+  note?: string | null
+  psidts_changed?: boolean
+  checked_at_text?: string | null
+  last_ok_text?: string | null
+}
+
+export interface BrowserAccountSummary {
+  id: string
+  name: string
+  email: string | null
+  auth_user: string
+  tier: string
+  enabled: boolean
+  cookie_id: string | null
+}
+
+export interface BrowserProfileInfo {
+  profile_key: string
+  browser: string
+  browser_name: string
+  profile_dir: string
+  profile_name: string
+  display_name: string
+  gaia_email: string
+  extension_installed: boolean
+  extension_enabled: boolean
+  auto_launch: boolean
+  connected?: boolean
+  instance_id?: string | null
+  accounts?: BrowserAccountSummary[]
+  account_count?: number
+}
+
+export interface BrowserInstanceInfo {
+  instance_id: string
+  browser_hint: string
+  browser_label: string
+  connected: boolean
+  extension_version: string | null
+  last_sync_at: number | null
+  cookie_ids: string[]
+  accounts: BrowserAccountSummary[]
+}
+
+export interface BrowsersOverviewResponse {
+  profiles: BrowserProfileInfo[]
+  instances: BrowserInstanceInfo[]
+  cookie_id_to_browser: Record<string, string>
+  connected_count: number
+}
+
+export interface ExtensionSyncStatus {
+  connected: boolean
+  connected_count?: number
+  last_seen_at: number | null
+  last_seen_age_seconds: number | null
+  extension_id: string
+  extension_version: string | null
+  browser_hint: string | null
+  last_sync_at: number | null
+  last_sync_result: {
+    ok?: boolean
+    message?: string
+    updated_count?: number
+    skipped_unmatched?: boolean
+    matched_accounts?: { id: string; name: string; email?: string | null }[]
+  } | null
+  consent?: 'accepted' | 'declined' | null
+  preferred_browser?: 'chrome' | 'edge' | null
+  pg_url: string
+}
+
+export interface CookieKeepalive {
+  config: {
+    enabled: boolean
+    interval_minutes: number
+    refresh_on_expired: boolean
+    browser_mode?: 'hidden' | 'headless' | 'off'
+    browser_interval_minutes?: number
+    extension_interval_minutes?: number
+  }
+  running: boolean
+  last_run_text: string | null
+  last_duration_ms: number | null
+  ok: number
+  failed: number
+  changed: number
+  errors: { account_id: string; time: string; error: string }[]
+  rows: CookieKeepaliveRow[]
+}
+
+export interface ActivityEntry {
+  id: string
+  time: string
+  protocol: string
+  model: string | null
+  mode: string
+  stream: boolean
+  status: 'active' | 'ok' | 'error' | 'aborted'
+  http_status: number | null
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  duration_ms: number | null
+  error: string | null
+  account_id: string | null
+  account_email: string | null
+  auth_user: string | null
+}
+
+export interface ActivitySnapshot {
+  active: number
+  capacity: number
+  items: ActivityEntry[]
+  totals: { ok: number; error: number; avg_ms: number }
+}
+
+export interface LiveModel {
+  id: string
+  displayName: string
+  chat: boolean
+  input_limit: number | null
+  output_limit: number | null
+  tier: string | null
+  probe: string | null
+  variants: string[]
+}
+
+export interface LiveModelsResponse {
+  ok: boolean
+  count: number
+  elapsed_ms: number
+  source: string
+  probed: boolean
+  account: { id?: string | null; email?: string | null; auth_user?: string | null; tier?: string | null }
+  warnings: string[]
+  models: LiveModel[]
+}
+
+export interface VerificationAccount {
+  id: string
+  name: string
+  email: string | null
+  auth_user: string
+  tier: string
+  enabled: boolean
+  reason: string | null
+  kind?: 'captcha' | 'account'
+  verify_url: string
+}
+
+export interface VerificationInfo {
+  count: number
+  accounts: VerificationAccount[]
+}
+
+export interface ErrorRecord {
+  id: string
+  ts: number
+  time: string
+  method: string
+  path: string
+  status: number
+  code: string | null
+  message: string
+  model: string | null
+  account_id: string | null
+  auth_user: string | null
+  account_email?: string | null
+  duration_ms: number | null
+  source: string
+  upstream_body: string | null
+  detail: string | null
+  traceback: string | null
+  exc_type: string | null
+}
+
+export interface ErrorListResponse {
+  items: ErrorRecord[]
+  count: number
+  capacity: number
+  totals: Record<string, number>
+}
+
+/** 单账号在某模型上的当日额度明细（对应后端 today_models 字段） */
+export interface PoolModelUsage {
+  requests: number
+  success: number
+  rate_limited: number
+  errors: number
+  total_tokens: number
+  configured_quota: number
+  configured_token_quota?: number | null
+  quota_used_percent: number
+  token_quota_used_percent?: number
+  cooldown_remaining: number
+  drip_mode: boolean
+  is_available: boolean
+}
+
+export interface ModelQuotaAccountDetail {
+  id: string
+  email: string
+  auth_user: string
+  tier: string
+  used: number
+  quota: number
+  remaining: number
+  cooldown: number
+}
+
+export interface ModelQuotaCard {
+  id: string
+  displayName: string
+  chat: boolean
+  status: 'available' | 'low' | 'cooling' | 'locked' | 'unavailable'
+  total_quota: number
+  used_requests: number
+  remaining_requests: number
+  remain_pct: number
+  eligible_accounts: number
+  available_accounts: number
+  cooling_accounts: number
+  total_tokens: number
+  required_tiers: string[]
+  variants: string[]
+  accounts: ModelQuotaAccountDetail[]
+}
+
+export interface ModelQuotasResponse {
+  ok: boolean
+  count: number
+  quota_reset: QuotaResetInfo
+  models: ModelQuotaCard[]
+}
+
+export interface BackendLogEntry {
+  id: number
+  ts: number
+  time: string
+  level: string
+  logger: string
+  message: string
+}
+
+export interface BackendLogsResponse {
+  level: string
+  count: number
+  items: BackendLogEntry[]
+}
+
+export interface PoolAccountRow {
+  id: string
+  name: string
+  email: string | null
+  auth_user: string
+  tier: string
+  enabled: boolean
+  needs_verification?: boolean
+  verification_reason?: string | null
+  group: string
+  today_total_requests: number
+  today_total_tokens: number
+  is_available: boolean
+  session_expired: boolean
+  network_faults: number
+  network_avoid_remaining: number
+  cooldown_remaining: number
+  model_cooldowns: Record<string, number>
+  today_models: Record<string, PoolModelUsage>
+  tier_default_limit?: number
+  model_requests: Record<string, number>
+  last_used: string | null
+  last_rate_limited: string | null
+}
+
+export interface NetworkInfoResponse {
+  port: number
+  listen_host: string
+  lan_ips: string[]
+  primary_lan_ip: string | null
+  current_origin: string
+  api_key_configured: boolean
+  api_key_count: number
+  web_password_configured: boolean
+  firewall_cmd_ps: string
+}
