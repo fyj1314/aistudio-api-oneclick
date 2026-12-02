@@ -51,6 +51,7 @@ class PreparedRequest:
     model: str = ""
     snapshot: str = ""
     ctx: SessionContext | None = None
+    output_tool_name: str = ""
 
 
 class AIStudioClient:

@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -160,6 +161,7 @@ EMPTY_FALLBACK_TEXT = (
 )
 
 _EMPTY_RECOVERY_ROUNDS = 2
+_SSE_KEEPALIVE_INTERVAL_SECONDS = 10.0
 
 
 def _build_stream_response(
@@ -168,6 +170,7 @@ def _build_stream_response(
     requested_model: str,
     include_usage: bool,
     path: str = "/v1/chat/completions",
+    request: Request | None = None,
     recover_empty: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> StreamingResponse:
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -204,8 +207,28 @@ def _build_stream_response(
             )
 
         stream_failure: Exception | None = None
+        client_disconnected = False
+        sse_iter = _sse_json(gemini_response)
+        pending_next: asyncio.Task[dict[str, Any]] | None = None
         try:
-            async for event in _sse_json(gemini_response):
+            while True:
+                if pending_next is None:
+                    pending_next = asyncio.create_task(sse_iter.__anext__())
+                done, _ = await asyncio.wait(
+                    {pending_next}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
+                )
+                if not done:
+                    if request is not None and await request.is_disconnected():
+                        client_disconnected = True
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+                task = pending_next
+                pending_next = None
+                try:
+                    event = task.result()
+                except StopAsyncIteration:
+                    break
                 if "error" in event:
                     err = (
                         event.get("error")
@@ -231,6 +254,21 @@ def _build_stream_response(
                         yield chunk
         except Exception as exc:  # 流中断保留异常，稍后决定是重试还是报错
             stream_failure = exc
+        finally:
+            with CancelScope(shield=True):
+                # 必须先取消并等待挂起的 __anext__() 任务结束，再关闭异步生成器，
+                # 否则会触发 "aclose(): asynchronous generator is already running"。
+                if pending_next is not None:
+                    if not pending_next.done():
+                        pending_next.cancel()
+                    await asyncio.gather(pending_next, return_exceptions=True)
+                await sse_iter.aclose()
+                body_iter = getattr(gemini_response, "body_iterator", None)
+                if body_iter is not None and hasattr(body_iter, "aclose"):
+                    await body_iter.aclose()
+
+        if client_disconnected:
+            return
 
         if stream_failure is not None and visible_chunks:
             from aistudio_api.infrastructure.utils.error_log import record_error
@@ -384,109 +422,154 @@ async def _fake_stream_response(
     include_usage: bool,
     request: Request | None = None,
 ) -> Any:
-    """假流式：非流式拿完整结果（含抗截断续写），再按块以 SSE 推给客户端。"""
-    from aistudio_api.application.api_service_gemini import generate_with_continuation
+    """假流式：非流式拿完整结果（含抗截断续写），等待期间保活心跳，拿到后再切片以 SSE 推给客户端。"""
+    from aistudio_api.application.api_service_gemini import (
+        _close_generation_task,
+        _RequestStreamingResponse,
+        generate_with_continuation,
+    )
 
     started = time.perf_counter()
-    try:
-        resp = await generate_with_continuation(model_id, gemini_req, client, flags)
-        content = gemini_response_to_openai(resp, requested_model=requested_model)
-    except Exception as exc:
-        return _error_from_exc(exc, request)
-
-    choice = content["choices"][0]
-    message = choice["message"]
-    usage = content.get("usage")
-    finish_reason = choice.get("finish_reason") or "stop"
-    raw_content = message.get("content")
-    text = raw_content if isinstance(raw_content, str) else ""
-    reasoning = message.get("reasoning_content")
-    tool_calls = message.get("tool_calls")
-    if not text and not tool_calls:
-        # 假流式同样是「一次非流式取全量」，空内容会让客户端判定整轮失败。
-        logger.warning("假流式上游空响应，返回兜底提示: model=%s", requested_model)
-        text = EMPTY_FALLBACK_TEXT
-        finish_reason = "stop"
-    chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
-    created = int(time.time())
-    delay = sleep_seconds_for_chunk(flags)
-    pieces = split_text_for_stream(text, flags.chunk_chars)
-    logger.info(
-        "假流式响应: model=%s, 字符=%d, 切片=%d, 用时=%.1fms",
-        requested_model,
-        len(text),
-        len(pieces),
-        (time.perf_counter() - started) * 1000,
+    gen_task = asyncio.create_task(
+        generate_with_continuation(model_id, gemini_req, client, flags)
     )
 
     async def event_stream() -> AsyncGenerator[str, None]:
-        yield _sse(
-            make_chunk(
-                chunk_id=chunk_id,
-                created=created,
-                model=requested_model,
-                delta={"role": "assistant"},
-            )
-        )
-        if isinstance(reasoning, str) and reasoning:
-            yield _sse(
-                make_chunk(
-                    chunk_id=chunk_id,
-                    created=created,
-                    model=requested_model,
-                    delta={"reasoning_content": reasoning},
+        try:
+            while not gen_task.done():
+                await asyncio.wait(
+                    {gen_task}, timeout=_SSE_KEEPALIVE_INTERVAL_SECONDS
                 )
-            )
-        for piece in pieces:
-            yield _sse(
-                make_chunk(
-                    chunk_id=chunk_id,
-                    created=created,
-                    model=requested_model,
-                    delta={"content": piece},
+                if not gen_task.done():
+                    if request is not None and await request.is_disconnected():
+                        return
+                    yield ": keepalive\n\n"
+            try:
+                resp = await gen_task
+                content = gemini_response_to_openai(
+                    resp, requested_model=requested_model
                 )
-            )
-            if delay > 0:
-                await asyncio.sleep(delay)
-        if isinstance(tool_calls, list) and tool_calls:
-            indexed = [
-                {"index": index, **call} for index, call in enumerate(tool_calls)
-            ]
-            yield _sse(
-                make_chunk(
-                    chunk_id=chunk_id,
-                    created=created,
-                    model=requested_model,
-                    delta={"tool_calls": indexed},
-                )
-            )
-        yield _sse(
-            make_chunk(
-                chunk_id=chunk_id,
-                created=created,
-                model=requested_model,
-                delta={},
-                finish_reason=finish_reason,
-            )
-        )
-        if include_usage:
-            yield _sse(
-                {
-                    "id": chunk_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": requested_model,
-                    "choices": [],
-                    "usage": usage
-                    or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                }
-            )
-        yield "data: [DONE]\n\n"
+            except Exception as exc:
+                from aistudio_api.infrastructure.utils.error_log import record_error
 
-    return StreamingResponse(
+                status, body = openai_error_payload(exc)
+                err = body.get("error") if isinstance(body, dict) else {}
+                err_dict = err if isinstance(err, dict) else {}
+                _err = record_error(
+                    path=request.url.path if request is not None else "/v1/chat/completions",
+                    method=request.method if request is not None else "POST",
+                    status=status,
+                    message=str(err_dict.get("message") or exc),
+                    code=str(err_dict.get("type") or "api_error"),
+                    exc=exc,
+                    upstream_body=str(exc),
+                    source="openai_fake_stream",
+                )
+                if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                    body["error"]["error_id"] = _err["id"]
+                yield _sse(body)
+                yield "data: [DONE]\n\n"
+                return
+
+            choice = content["choices"][0]
+            message = choice["message"]
+            usage = content.get("usage")
+            finish_reason = choice.get("finish_reason") or "stop"
+            raw_content = message.get("content")
+            text = raw_content if isinstance(raw_content, str) else ""
+            reasoning = message.get("reasoning_content")
+            tool_calls = message.get("tool_calls")
+            if not text and not tool_calls:
+                # 假流式同样是「一次非流式取全量」，空内容会让客户端判定整轮失败。
+                logger.warning("假流式上游空响应，返回兜底提示: model=%s", requested_model)
+                text = EMPTY_FALLBACK_TEXT
+                finish_reason = "stop"
+            chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            delay = sleep_seconds_for_chunk(flags)
+            # 当间隔为 0（默认假流式）时一次性推出整段正文，避免人工切片与逐片等待
+            pieces = (
+                ([text] if text else [])
+                if (delay <= 0 or flags.chunk_chars <= 0)
+                else split_text_for_stream(text, flags.chunk_chars)
+            )
+            logger.info(
+                "假流式响应: model=%s, 字符=%d, 切片=%d, 用时=%.1fms",
+                requested_model,
+                len(text),
+                len(pieces),
+                (time.perf_counter() - started) * 1000,
+            )
+
+            yield _sse(
+                make_chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=requested_model,
+                    delta={"role": "assistant"},
+                )
+            )
+            if isinstance(reasoning, str) and reasoning:
+                yield _sse(
+                    make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=requested_model,
+                        delta={"reasoning_content": reasoning},
+                    )
+                )
+            for piece in pieces:
+                yield _sse(
+                    make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=requested_model,
+                        delta={"content": piece},
+                    )
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            if isinstance(tool_calls, list) and tool_calls:
+                indexed = [
+                    {"index": index, **call} for index, call in enumerate(tool_calls)
+                ]
+                yield _sse(
+                    make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=requested_model,
+                        delta={"tool_calls": indexed},
+                    )
+                )
+            yield _sse(
+                make_chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=requested_model,
+                    delta={},
+                    finish_reason=finish_reason,
+                )
+            )
+            if include_usage:
+                yield _sse(
+                    {
+                        "id": chunk_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": requested_model,
+                        "choices": [],
+                        "usage": usage
+                        or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    }
+                )
+            yield "data: [DONE]\n\n"
+        finally:
+            await _close_generation_task(gen_task)
+
+    return _RequestStreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        generation_task=gen_task,
     )
 
 
@@ -538,6 +621,8 @@ async def chat_completions(
     # 拿到真实内容就补发给客户端；全部失败才用兜底提示，避免客户端收到空回复。
     async def _recover_empty() -> dict[str, Any] | None:
         for round_index in range(_EMPTY_RECOVERY_ROUNDS):
+            if await request.is_disconnected():
+                return None
             try:
                 retry_resp = await generate_with_continuation(
                     model_id, gemini_req, client, flags
@@ -582,6 +667,7 @@ async def chat_completions(
             requested_model=requested_model,
             flags=flags,
             include_usage=include_usage,
+            request=request,
         )
 
     if stream:
@@ -596,6 +682,7 @@ async def chat_completions(
             requested_model=requested_model,
             include_usage=include_usage,
             path=request.url.path,
+            request=request,
             recover_empty=_recover_empty,
         )
 

@@ -52,6 +52,40 @@ def _summarize_error_body(raw_response: str, limit: int = 500) -> str:
     return compact
 
 
+_OUTPUT_ARG_KEYS = ("content", "text", "answer", "output", "result", "message")
+
+
+def _extract_output_tool_call_text(call: dict[str, object]) -> str:
+    """从 output_text 工具调用字典里提取正文内容。"""
+    args = call.get("args")
+    if isinstance(args, dict):
+        for key in _OUTPUT_ARG_KEYS:
+            value = args.get(key)
+            if isinstance(value, str) and value != "":
+                return value
+        for value in args.values():
+            if isinstance(value, str) and value != "":
+                return value
+    raw_arguments = call.get("arguments")
+    if isinstance(raw_arguments, str) and raw_arguments != "":
+        stripped = raw_arguments.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return raw_arguments
+            if isinstance(parsed, dict):
+                for key in _OUTPUT_ARG_KEYS:
+                    value = parsed.get(key)
+                    if isinstance(value, str) and value != "":
+                        return value
+                for value in parsed.values():
+                    if isinstance(value, str) and value != "":
+                        return value
+        return raw_arguments
+    return ""
+
+
 class StreamingGateway:
     def __init__(self, session: GatewaySession | None = None):
         self._session = session
@@ -67,8 +101,11 @@ class StreamingGateway:
         if self._session is None:
             raise RuntimeError("gateway session is required for streaming")
         request_body = request.body
+        output_tool_name = str(getattr(request, "output_tool_name", "") or "").strip()
         logger.debug("开始流式解析: model=%s, body_len=%d", model, len(request_body))
-        parser = IncrementalJSONStreamParser()
+        parser = IncrementalJSONStreamParser(
+            output_tool_name=output_tool_name or None
+        )
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         latest_usage: dict[str, object] | None = None
         latest_finish_reason: int | None = None
@@ -81,6 +118,7 @@ class StreamingGateway:
         body_started = False
         inline_thought_buf = ""
         pending_text_sig: str | None = None
+        emitted_output_tool_text = ""
 
         def _flush_inline_thought_prefix(
             chunk_text: str, text_sig: str = ""
@@ -127,6 +165,7 @@ class StreamingGateway:
             parsed_chunk: list[object],
         ) -> list[tuple[str, object | None]]:
             nonlocal latest_usage, latest_finish_reason, latest_response_id
+            nonlocal body_started, emitted_output_tool_text
             events: list[tuple[str, object | None]] = []
             usage = parse_chunk_usage(parsed_chunk)
             if usage:
@@ -152,7 +191,31 @@ class StreamingGateway:
             if candidate.reasoning_images:
                 events.append(("reasoning_images", candidate.reasoning_images))
             if candidate.function_calls:
-                events.append(("tool_calls", candidate.function_calls))
+                if output_tool_name:
+                    remaining_calls: list[dict[str, object]] = []
+                    for call in candidate.function_calls:
+                        if str(call.get("name") or "") == output_tool_name:
+                            full_text = _extract_output_tool_call_text(call)
+                            if emitted_output_tool_text:
+                                if full_text.startswith(emitted_output_tool_text) or len(full_text) > len(emitted_output_tool_text):
+                                    tail = full_text[len(emitted_output_tool_text) :]
+                                else:
+                                    tail = ""
+                                emitted_output_tool_text = ""
+                            else:
+                                tail = full_text
+                            sig = call.get("thought_signature")
+                            if isinstance(sig, str) and sig:
+                                events.append(("thought_signature", sig))
+                            if tail:
+                                body_started = True
+                                events.append(("body", tail))
+                        else:
+                            remaining_calls.append(call)
+                    if remaining_calls:
+                        events.append(("tool_calls", remaining_calls))
+                else:
+                    events.append(("tool_calls", candidate.function_calls))
             if candidate.images:
                 events.append(("images", candidate.images))
             if candidate.text:
@@ -201,6 +264,13 @@ class StreamingGateway:
                         for event in emit_parsed_chunk(parsed_chunk):
                             emitted_any_chunk = True
                             yield event
+                    if status_code == 200 and output_tool_name:
+                        delta_tool = parser.drain_output_tool_delta()
+                        if delta_tool:
+                            emitted_output_tool_text += delta_tool
+                            body_started = True
+                            emitted_any_chunk = True
+                            yield ("body", delta_tool)
         trailing_text = utf8_decoder.decode(b"", final=True)
         if trailing_text:
             if status_code != 200:
@@ -209,6 +279,13 @@ class StreamingGateway:
                 for event in emit_parsed_chunk(parsed_chunk):
                     emitted_any_chunk = True
                     yield event
+            if status_code == 200 and output_tool_name:
+                delta_tool = parser.drain_output_tool_delta()
+                if delta_tool:
+                    emitted_output_tool_text += delta_tool
+                    body_started = True
+                    emitted_any_chunk = True
+                    yield ("body", delta_tool)
 
         for parsed_chunk in parser.finish():
             for event in emit_parsed_chunk(parsed_chunk):

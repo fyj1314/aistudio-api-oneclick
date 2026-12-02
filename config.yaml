@@ -58,9 +58,9 @@ enhancements:
     continue_prompt: 请紧接着上文被截断的位置继续输出，不要重复已经写过的内容，也不要添加任何解释。
     ignore_client_max_tokens: true
   fake_stream:
-    enabled: true
+    enabled: false
     chunk_chars: 16
-    chunk_delay_ms: 10
+    chunk_delay_ms: 0
   model_list:
     chat_only: true
     include_base: false

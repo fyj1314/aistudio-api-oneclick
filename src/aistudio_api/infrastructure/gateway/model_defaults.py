@@ -417,7 +417,7 @@ def _default_config() -> dict[str, object]:
             },
         },
         "enhancements": {
-            # 抗截断：上游返回 MAX_TOKENS 时自动续写并把多轮文本拼接成完整结果
+            # 抗截断：强制注入 output_text 工具输出正文，流式逐字解码还原、不续写
             "anti_truncation": {
                 "enabled": True,
                 "mode": "tool_output",

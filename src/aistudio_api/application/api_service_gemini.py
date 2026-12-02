@@ -325,9 +325,26 @@ async def generate_with_continuation(
         account_email=acc.get("account_email"),
         auth_user=acc.get("auth_user"),
     )
+    activity_finished = False
     try:
         resp = await _generate_inner(model_path, req, client, flags)
+        usage = getattr(resp, "usageMetadata", None)
+        activity_finished = True
+        activity_log.finish(
+            entry_id,
+            status="ok",
+            http_status=200,
+            prompt_tokens=getattr(usage, "promptTokenCount", 0) if usage else 0,
+            completion_tokens=getattr(usage, "candidatesTokenCount", 0) if usage else 0,
+            total_tokens=getattr(usage, "totalTokenCount", 0) if usage else 0,
+            model=getattr(resp, "modelVersion", None) or model_path,
+            account_id=acc.get("account_id"),
+            account_email=acc.get("account_email"),
+            auth_user=acc.get("auth_user"),
+        )
+        return resp
     except Exception as exc:
+        activity_finished = True
         activity_log.finish(
             entry_id,
             status="error",
@@ -335,20 +352,18 @@ async def generate_with_continuation(
             http_status=getattr(exc, "status", None),
         )
         raise
-    usage = getattr(resp, "usageMetadata", None)
-    activity_log.finish(
-        entry_id,
-        status="ok",
-        http_status=200,
-        prompt_tokens=getattr(usage, "promptTokenCount", 0) if usage else 0,
-        completion_tokens=getattr(usage, "candidatesTokenCount", 0) if usage else 0,
-        total_tokens=getattr(usage, "totalTokenCount", 0) if usage else 0,
-        model=getattr(resp, "modelVersion", None) or model_path,
-        account_id=acc.get("account_id"),
-        account_email=acc.get("account_email"),
-        auth_user=acc.get("auth_user"),
-    )
-    return resp
+    finally:
+        if not activity_finished:
+            end_acc = current_attempt_account() or acc
+            activity_log.finish(
+                entry_id,
+                status="aborted",
+                error="客户端断开或任务已取消",
+                model=model_path,
+                account_id=end_acc.get("account_id"),
+                account_email=end_acc.get("account_email"),
+                auth_user=end_acc.get("auth_user"),
+            )
 
 
 async def _generate_inner(
@@ -1673,6 +1688,7 @@ def _build_gemini_fake_stream(
             account_email=_fake_acc.get("account_email"),
             auth_user=_fake_acc.get("auth_user"),
         )
+        activity_finished = False
         try:
             resp = await generate_with_continuation(
                 model_path, req, client, flags, track_activity=False
@@ -1681,7 +1697,12 @@ def _build_gemini_fake_stream(
             response_id = resp.responseId
             text = response_text(resp)
             delay = sleep_seconds_for_chunk(flags)
-            for piece in split_text_for_stream(text, flags.chunk_chars):
+            pieces = (
+                ([text] if text else [])
+                if (delay <= 0 or flags.chunk_chars <= 0)
+                else split_text_for_stream(text, flags.chunk_chars)
+            )
+            for piece in pieces:
                 chunk = format_sse_event(
                     "body", piece, model_version=target_model, response_id=response_id
                 )
@@ -1739,6 +1760,7 @@ def _build_gemini_fake_stream(
                 final_payload["modelVersion"] = target_model
             if response_id:
                 final_payload["responseId"] = response_id
+            activity_finished = True
             activity_log.finish(
                 _fake_id,
                 status="ok",
@@ -1762,6 +1784,7 @@ def _build_gemini_fake_stream(
             from aistudio_api.infrastructure.utils.error_log import record_error
 
             logger.warning("假流式(Gemini)生成失败: %s", exc)
+            activity_finished = True
             activity_log.finish(
                 _fake_id,
                 status="error",
@@ -1771,6 +1794,18 @@ def _build_gemini_fake_stream(
             )
             record_error(path=f"/v1beta/models/{model_path}:streamGenerateContent", method="POST", status=502, message=str(exc), code="fake_stream_error", model=model_path, exc=exc, source="gemini_fake_stream")
             yield format_sse_error(exc)
+        finally:
+            if not activity_finished:
+                end_acc = current_attempt_account() or _fake_acc
+                activity_log.finish(
+                    _fake_id,
+                    status="aborted",
+                    error="客户端断开或任务已取消",
+                    model=model_path,
+                    account_id=end_acc.get("account_id"),
+                    account_email=end_acc.get("account_email"),
+                    auth_user=end_acc.get("auth_user"),
+                )
 
     return _RequestStreamingResponse(
         stream_fake(),
@@ -1794,9 +1829,15 @@ def _build_gemini_streaming_response(
         )
 
         _act_acc = current_attempt_account() or {}
+        if flags and flags.fake_stream:
+            _act_mode = "假流式"
+        elif flags and flags.anti_truncation:
+            _act_mode = "抗截断"
+        else:
+            _act_mode = "流式"
         _act_id = activity_log.begin(
             model=model_path,
-            mode=("假流式" if (flags and flags.fake_stream) else "流式"),
+            mode=_act_mode,
             protocol=activity_log.current_protocol(),
             stream=True,
             account_id=_act_acc.get("account_id"),
@@ -1811,6 +1852,7 @@ def _build_gemini_streaming_response(
         stream_start_time = time.perf_counter()
         streamed_text_parts: list[str] = []
         output_tool_parts: list[str] = []
+        activity_finished = False
         try:
             logger.info(
                 "流式请求: model=%s, 轮数=%d",
@@ -1876,6 +1918,8 @@ def _build_gemini_streaming_response(
                         ctx=effective_ctx,
                     )
                     request_ctx = prepared.ctx or effective_ctx
+                    if output_tool:
+                        prepared.output_tool_name = output_tool
                     auth_manager.current_prepared = prepared
                     async with aclosing(
                         client.stream_generate_content(
@@ -1883,30 +1927,51 @@ def _build_gemini_streaming_response(
                         )
                     ) as events:
                         async for event_type, text in events:
-                            # 正文工具：把函数调用参数里的正文抽出来，稍后作为正文推送
+                            # 正文工具兜底：若底层直接以 tool_calls 事件吐出 output_tool，立即剥壳还原为普通文本块推送
                             if (
                                 event_type == "tool_calls"
                                 and output_tool
                                 and isinstance(text, list)
                             ):
                                 remaining: list[object] = []
+                                immediate_pieces: list[str] = []
                                 for call in text:
                                     if (
                                         isinstance(call, dict)
                                         and str(call.get("name") or "") == output_tool
                                     ):
-                                        out_piece = args_to_text(call.get("args"))
+                                        out_piece = args_to_text(
+                                            call.get("args")
+                                            if call.get("args") is not None
+                                            else call.get("arguments")
+                                        )
                                         if out_piece:
                                             output_tool_parts.append(out_piece)
+                                            immediate_pieces.append(out_piece)
                                     else:
                                         remaining.append(call)
-                                if output_tool_parts and not remaining:
-                                    logger.info(
-                                        "抗截断(工具输出/流式): 收到 %s 参数，累计 %d 字",
-                                        output_tool,
-                                        sum(len(p) for p in output_tool_parts),
+                                for out_piece in immediate_pieces:
+                                    chunk = format_sse_event(
+                                        "body",
+                                        out_piece,
+                                        model_version=normalized.model,
+                                        response_id=latest_response_id,
+                                        thought_signature=buffered_thought_sig,
                                     )
-                                    continue
+                                    if chunk:
+                                        buffered_thought_sig = None
+                                        if not has_yielded_data:
+                                            ttft_ms = (
+                                                time.perf_counter() - stream_start_time
+                                            ) * 1000
+                                            logger.info(
+                                                "流式首包到达: model=%s, ttft=%.1fms",
+                                                normalized.model,
+                                                ttft_ms,
+                                            )
+                                        streamed_text_parts.append(out_piece)
+                                        has_yielded_data = True
+                                        yield chunk
                                 if not remaining:
                                     continue
                                 text = remaining
@@ -2038,28 +2103,17 @@ def _build_gemini_streaming_response(
                 raise last_stream_error
             target_model = normalized.model if normalized else model_path
 
-            # 抗截断（工具输出模式）：正文已经在函数参数里拿到，直接补发正文，不再续写
-            if output_tool and output_tool_parts:
-                merged_output = "".join(output_tool_parts)
-                chunk = format_sse_event(
-                    "body",
-                    merged_output,
-                    model_version=target_model,
-                    response_id=latest_response_id,
-                )
-                if chunk:
-                    streamed_text_parts.append(merged_output)
-                    yield chunk
+            # 抗截断（工具输出模式）：正文已在流中逐字还原为普通文本块推送，这里仅收尾状态
+            if output_tool and (output_tool_parts or streamed_text_parts):
                 final_finish_reason = "STOP"
                 logger.info(
-                    "抗截断(工具输出): 正文取自 %s 参数，长度=%d",
+                    "抗截断(工具输出): 已流式还原 %s 参数正文，长度=%d",
                     output_tool,
-                    len(merged_output),
+                    sum(len(p) for p in streamed_text_parts),
                 )
 
             # 上游零正文（安全拦截 / 空候选 / 首包后立刻结束）：先用非流式补一次真实内容，
             # 补不到就给一句兜底提示，最后统一把 SAFETY 一类 finishReason 收敛成 STOP。
-            # 注意：抗截断工具输出模式下的正文在上一段才补发，不能在这里误判为空响应。
             if not has_yielded_data and not (output_tool and output_tool_parts):
                 recovered_text = ""
                 try:
@@ -2070,6 +2124,10 @@ def _build_gemini_streaming_response(
                     )
                     recovered_resp = None
                 if recovered_resp is not None:
+                    if output_tool:
+                        recovered_resp = apply_output_tool_result(
+                            recovered_resp, output_tool
+                        )
                     recovered_text = response_visible_text(recovered_resp)
                     if recovered_resp.usageMetadata is not None:
                         final_usage = _accumulate_usage(
@@ -2108,29 +2166,33 @@ def _build_gemini_streaming_response(
                 final_finish_reason = "STOP"
                 has_yielded_data = True
 
-            # 抗截断：流式被上游截断、或模型主动调用了「继续生成」工具后，用非流式补齐继续以 SSE 推送
+            # 抗截断：流式被上游截断、或模型主动调用了「继续生成」工具后，继续流式续写并实时 SSE 推送
             # 优先级：工具输出（已在上面处理，不再续写）> 工具调用续写（需签名）> 文本「继续」
             continuation_rounds = 0
             if (
                 stream_completed
                 and flags is not None
                 and flags.anti_truncation
+                and (flags.mode or "").strip().lower() not in ("tool_output", "tool")
                 and int(flags.max_rounds) > 0
                 and not (output_tool and output_tool_parts)
                 and (continue_requested or "MAX_TOKENS" in final_finish_reason.upper())
             ):
                 from aistudio_api.api.schemas import GeminiContent, GeminiPart
 
-                partial_text = "".join(streamed_text_parts)
+                total_text = "".join(streamed_text_parts)
+                last_turn_text = total_text
                 working_req = req
                 contents = list(working_req.contents)
                 continue_sig: str | None = None
+                can_stream_cont = request_ctx is not None and callable(
+                    getattr(client, "stream_generate_content", None)
+                )
                 for _round in range(int(flags.max_rounds)):
-                    # 流式已经把文本推给客户端了，不能再「重跑更长的版本」，
-                    # 所以这里一律走追加历史的续写：优先工具循环，其次文本「继续」。
+                    # 每轮只把上一轮新产出的片段追加到历史，避免多轮续写把已写段落重复喂给模型
                     if continue_tool and continue_sig:
                         model_turn, user_turn = build_continue_turns(
-                            partial_text, continue_tool, continue_sig
+                            last_turn_text, continue_tool, continue_sig
                         )
                         contents = [*list(contents), model_turn, user_turn]
                         cont_req = working_req.model_copy(
@@ -2139,13 +2201,13 @@ def _build_gemini_streaming_response(
                         logger.info(
                             "流式抗截断(工具调用): 第 %d 轮续写，已获 %d 字",
                             _round + 1,
-                            len(partial_text),
+                            len(total_text),
                         )
                     else:
                         contents = [
                             *list(contents),
                             GeminiContent(
-                                role="model", parts=[GeminiPart(text=partial_text)]
+                                role="model", parts=[GeminiPart(text=last_turn_text)]
                             ),
                             GeminiContent(
                                 role="user",
@@ -2158,49 +2220,164 @@ def _build_gemini_streaming_response(
                         logger.info(
                             "流式抗截断(文本): 第 %d 轮续写，已获 %d 字",
                             _round + 1,
-                            len(partial_text),
+                            len(total_text),
                         )
-                    try:
-                        cont_resp = await _do_generate_content(
-                            model_path, cont_req, client
+
+                    cont_turn_parts: list[str] = []
+                    cont_finish = "STOP"
+                    cont_sig: str | None = None
+                    cont_continue_requested = False
+
+                    if can_stream_cont and request_ctx is not None:
+                        try:
+                            cont_norm = normalize_gemini_request(cont_req, model_path)
+                            cont_prepared = await _prepare_content_request(
+                                client,
+                                cont_norm,
+                                None,
+                                force_recreate_signer=False,
+                                ctx=request_ctx,
+                            )
+                            cont_usage: dict[str, object] | None = None
+                            cont_buffered_sig: str | None = None
+                            async with aclosing(
+                                client.stream_generate_content(
+                                    model=cont_norm.model, prepared=cont_prepared
+                                )
+                            ) as cont_events:
+                                async for c_type, c_val in cont_events:
+                                    if (
+                                        c_type == "tool_calls"
+                                        and continue_tool
+                                        and isinstance(c_val, list)
+                                    ):
+                                        filtered_calls = [
+                                            call
+                                            for call in c_val
+                                            if not (
+                                                isinstance(call, dict)
+                                                and str(call.get("name") or "")
+                                                == continue_tool
+                                            )
+                                        ]
+                                        if len(filtered_calls) != len(c_val):
+                                            cont_continue_requested = True
+                                        if not filtered_calls:
+                                            continue
+                                        c_val = filtered_calls
+                                    if c_type == "usage":
+                                        cont_usage = (
+                                            c_val if isinstance(c_val, dict) else None
+                                        )
+                                    elif c_type == "finish_reason":
+                                        if c_val not in (None, 0, 22):
+                                            cont_finish = (
+                                                to_gemini_finish_reason(c_val)
+                                                if isinstance(c_val, int)
+                                                else str(c_val)
+                                            )
+                                    elif c_type == "response_id":
+                                        latest_response_id = str(c_val)
+                                    elif c_type == "thought_signature":
+                                        cont_sig = str(c_val)
+                                        if cont_buffered_sig:
+                                            chunk = format_sse_event(
+                                                "thought_signature",
+                                                cont_buffered_sig,
+                                                model_version=cont_norm.model,
+                                                response_id=latest_response_id,
+                                            )
+                                            if chunk:
+                                                yield chunk
+                                        cont_buffered_sig = cont_sig
+                                    elif c_type == "done":
+                                        continue
+                                    else:
+                                        chunk = format_sse_event(
+                                            c_type,
+                                            c_val,
+                                            model_version=cont_norm.model,
+                                            response_id=latest_response_id,
+                                            thought_signature=cont_buffered_sig,
+                                        )
+                                        if chunk:
+                                            cont_buffered_sig = None
+                                            if c_type == "body" and isinstance(
+                                                c_val, str
+                                            ):
+                                                cont_turn_parts.append(c_val)
+                                            yield chunk
+                            if cont_buffered_sig:
+                                chunk = format_sse_event(
+                                    "thought_signature",
+                                    cont_buffered_sig,
+                                    model_version=cont_norm.model,
+                                    response_id=latest_response_id,
+                                )
+                                if chunk:
+                                    yield chunk
+                            if cont_usage is not None:
+                                final_usage = _accumulate_usage(
+                                    final_usage, to_gemini_usage_metadata(cont_usage)
+                                )
+                        except Exception as cont_exc:
+                            logger.warning("流式抗截断续写失败，先返回已获得内容: %s", cont_exc)
+                            break
+                        chunk_text = "".join(cont_turn_parts)
+                        latest_sig = cont_sig
+                        continue_requested = cont_continue_requested
+                    else:
+                        try:
+                            cont_resp = await _do_generate_content(
+                                model_path, cont_req, client
+                            )
+                        except Exception as cont_exc:
+                            logger.warning("抗截断续写失败，先返回已获得内容: %s", cont_exc)
+                            break
+                        chunk_text = response_visible_text(cont_resp)
+                        cont_finish = _response_finish(cont_resp)
+                        if chunk_text:
+                            chunk = format_sse_event(
+                                "body",
+                                chunk_text,
+                                model_version=target_model,
+                                response_id=latest_response_id,
+                            )
+                            if chunk:
+                                yield chunk
+                        if cont_resp.usageMetadata is not None:
+                            final_usage = _accumulate_usage(
+                                final_usage, cont_resp.usageMetadata
+                            )
+                        continue_requested = response_continue_called(
+                            cont_resp, continue_tool
                         )
-                    except Exception as cont_exc:
-                        logger.warning("抗截断续写失败，先返回已获得内容: %s", cont_exc)
-                        break
-                    chunk_text = response_visible_text(cont_resp)
-                    cont_finish = _response_finish(cont_resp)
+                        latest_sig = response_continue_signature(
+                            cont_resp, continue_tool
+                        )
+
                     if chunk_text:
-                        partial_text += chunk_text
-                        chunk = format_sse_event(
-                            "body",
-                            chunk_text,
-                            model_version=target_model,
-                            response_id=latest_response_id,
-                        )
-                        if chunk:
-                            yield chunk
-                    if cont_resp.usageMetadata is not None:
-                        final_usage = _accumulate_usage(
-                            final_usage, cont_resp.usageMetadata
-                        )
+                        last_turn_text = chunk_text
+                        total_text += chunk_text
+                        streamed_text_parts.append(chunk_text)
+                    else:
+                        last_turn_text = ""
                     continuation_rounds += 1
-                    continue_requested = response_continue_called(
-                        cont_resp, continue_tool
-                    )
-                    latest_sig = response_continue_signature(cont_resp, continue_tool)
                     if latest_sig:
                         continue_sig = latest_sig
+                    if not chunk_text and not continue_requested:
+                        break
                     if not continue_requested:
                         if cont_finish != "MAX_TOKENS":
                             final_finish_reason = to_gemini_finish_reason(cont_finish)
                             break
-                        # 仍被截断且模型未再调用工具：交给下一轮按「放大预算/文本续写」处理
+                        # 仍被截断且模型未再调用工具：交给下一轮按「文本续写」处理
                         continue_requested = False
                 if continuation_rounds:
                     logger.info(
                         "流式抗截断完成: 续写=%d 轮, 总字符=%d, finish=%s",
                         continuation_rounds,
-                        len(partial_text),
+                        len(total_text),
                         final_finish_reason,
                     )
 
@@ -2236,6 +2413,7 @@ def _build_gemini_streaming_response(
                 pt,
                 ct,
             )
+            activity_finished = True
             activity_log.finish(
                 _act_id,
                 status="ok",
@@ -2264,6 +2442,7 @@ def _build_gemini_streaming_response(
             from aistudio_api.infrastructure.utils.error_log import record_error
 
             logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
+            activity_finished = True
             activity_log.finish(
                 _act_id,
                 status="error",
@@ -2273,6 +2452,21 @@ def _build_gemini_streaming_response(
             )
             record_error(path=f"/v1beta/models/{model_path}:streamGenerateContent", method="POST", status=502, message=str(exc), code="stream_error", model=model_path, exc=exc, source="gemini_stream")
             yield format_sse_error(exc)
+        finally:
+            if not activity_finished:
+                end_acc_meta, end_acc_id = _request_account(request_ctx)
+                end_ctx = current_attempt_account() or _act_acc
+                activity_log.finish(
+                    _act_id,
+                    status="aborted",
+                    error="客户端断开或任务已取消",
+                    model=normalized.model if normalized else model_path,
+                    account_id=end_acc_id or end_ctx.get("account_id"),
+                    account_email=getattr(end_acc_meta, "email", None)
+                    or end_ctx.get("account_email"),
+                    auth_user=getattr(end_acc_meta, "auth_user", None)
+                    or end_ctx.get("auth_user"),
+                )
 
     return _RequestStreamingResponse(
         stream_with_retries(),
