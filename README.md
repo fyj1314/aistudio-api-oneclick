@@ -1,6 +1,8 @@
 # AI Studio Proxy（aistudio-api 号池网关）
 
 > 面向 **Google AI Studio (PG)** 的多账号、多浏览器号池反代网关，将网页端 AI Studio 转换为标准的 **OpenAI 兼容接口（`/v1/*`）** 与 **Google Gemini 原生接口（`/v1beta/*`）**，配套真实浏览器专用 Cookie 同步扩展、PowerShell 交互式启动器，以及支持**白天 / 夜间模式**的可视化 Web 控制台。
+>
+> 本项目基于 [DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api) 二次开发，遵循 **MIT License** 开源（详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。
 
 ---
 
@@ -189,4 +191,53 @@ npx vite build
 # 运行单元测试
 cd ..
 uv run --with pytest --with pytest-asyncio --python .venv\Scripts\python.exe python -m pytest -q tests/unit
+```
+
+---
+
+## 借物表与致谢（Credits & Acknowledgments）
+
+本项目基于以下开源项目与社区实现进行二次开发与整合，各自仍遵循其原始开源许可：
+
+- **[DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api)**（MIT License）：上游基础项目，提供了 FastAPI 网关核心架构、Wire 协议编解码、账号轮换框架与 `waa-signer` 集成基础。
+- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**：提供了内嵌 SpiderMonkey 152 运行时、Firefox 152 DOM / WebIDL 宿主环境及 uTLS 传输层参考实现（独立模块 `waa-signer` 由其核心逻辑适配抽取）。
+- **[Lianues/aistudio-pg-bridge](https://github.com/Lianues/aistudio-pg-bridge)**：开创了无浏览器 WAA 证明签名服务思路与 `/v1/proof/mint` 接口规范。
+- **[spinsnow](https://waa.spinsnow.fun)**：提供了稳定的 Node.js VM WAA 证明中继方案参考。
+- **[Camoufox](https://github.com/daijro/camoufox)** & **[go-browserforge](https://github.com/brainplusplus/go-browserforge)**：提供了真实浏览器指纹数据集与抗指纹生成算法。
+- **[Cookie-Editor](https://github.com/Moustachauve/cookie-editor)**：内置「AI Studio PG · Cookie 同步」扩展的浏览器 Cookie 采集与导出格式仿照其机制编写，并收敛到仅读取 Google AI Studio 相关站点。
+
+---
+
+## 开源协议（License）
+
+本项目采用 **[MIT License](LICENSE)** 开源：
+
+- 上游原项目：[https://github.com/DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api)（`Copyright (c) 2026 DeconstructedCube`，MIT License）
+- 本仓库二次开发与新增部分：`Copyright (c) 2026 sitingge`（MIT License）
+
+完整许可正文请查看 [LICENSE](LICENSE)，上游版权声明保留与第三方组件归属说明请查看 [NOTICE](NOTICE)。
+
+```text
+MIT License
+
+Copyright (c) 2026 DeconstructedCube
+Copyright (c) 2026 sitingge
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
