@@ -1,7 +1,7 @@
 # aistudio-api
 
 <p align="center">
-  <a href="https://github.com/sitingge/gereng-aituchuang"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Gemini-4f46e5?style=flat-square&logo=google" alt="OpenAI + Gemini API"></a>
+  <a href="https://github.com/sitingge/aistudio-api-oneclick"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Gemini-4f46e5?style=flat-square&logo=google" alt="OpenAI + Gemini API"></a>
   <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/Framework-FastAPI-0ea5e9?style=flat-square&logo=fastapi" alt="FastAPI"></a>
   <a href="https://vuejs.org/"><img src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Vite-6366f1?style=flat-square&logo=vuedotjs" alt="Vue 3"></a>
   <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/Python-3.11%2B%20%7C%20uv-4338ca?style=flat-square&logo=python" alt="Python uv"></a>
@@ -112,8 +112,8 @@ Project documentation:
 - **From GitHub Source**:
 
 ```powershell
-git clone https://github.com/sitingge/gereng-aituchuang.git
-cd gereng-aituchuang
+git clone https://github.com/sitingge/aistudio-api-oneclick.git
+cd aistudio-api-oneclick
 .\install.bat
 .\start.bat
 ```
@@ -136,8 +136,8 @@ Open **`http://localhost:8080`** to access the Web Console.
 ### Linux / macOS
 
 ```bash
-git clone https://github.com/sitingge/gereng-aituchuang.git
-cd gereng-aituchuang
+git clone https://github.com/sitingge/aistudio-api-oneclick.git
+cd aistudio-api-oneclick
 bash install.sh
 bash start.sh
 ```
