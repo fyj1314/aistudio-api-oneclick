@@ -1,17 +1,16 @@
 # aistudio-api
 
 <p align="center">
-  <a href="https://github.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/API-Gemini%20v1beta-4285F4?style=flat-square&logo=google" alt="Gemini API"></a>
-  <a href="https://hub.docker.com/r/bedrockblock/aistudio-api"><img src="https://img.shields.io/badge/Docker-bedrockblock%2Faistudio--api-2496ED?style=flat-square&logo=docker" alt="Docker Hub"></a>
-  <a href="https://deepwiki.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/DeepWiki-Docs-5B68E4?style=flat-square" alt="DeepWiki"></a>
-  <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/Framework-FastAPI-009688?style=flat-square&logo=fastapi" alt="FastAPI"></a>
-  <a href="https://vuejs.org/"><img src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Vite-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue 3"></a>
-  <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/Python-3.11%2B%20%7C%20uv-261230?style=flat-square&logo=python" alt="Python uv"></a>
+  <a href="https://github.com/sitingge/gereng-aituchuang"><img src="https://img.shields.io/badge/API-OpenAI%20%2B%20Gemini-4f46e5?style=flat-square&logo=google" alt="OpenAI + Gemini API"></a>
+  <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/Framework-FastAPI-0ea5e9?style=flat-square&logo=fastapi" alt="FastAPI"></a>
+  <a href="https://vuejs.org/"><img src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Vite-6366f1?style=flat-square&logo=vuedotjs" alt="Vue 3"></a>
+  <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/Python-3.11%2B%20%7C%20uv-4338ca?style=flat-square&logo=python" alt="Python uv"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License"></a>
 </p>
 
 <p align="center">
-  Google AI Studio reverse proxy gateway that exposes native Google Gemini API interfaces.
+  A multi-account, multi-browser pool reverse proxy gateway for Google AI Studio (PG), derived from <a href="https://github.com/DeconstructedCube/aistudio-api">DeconstructedCube/aistudio-api</a>.<br/>
+  Exposes both <b>OpenAI-compatible (/v1/*)</b> and <b>native Google Gemini (/v1beta/*)</b> APIs, paired with a dedicated PG Cookie sync extension and a light/dark Web console.
 </p>
 
 <p align="center">
@@ -25,16 +24,16 @@
 - [Features](#features)
 - [Architecture & Documentation](#architecture--documentation)
 - [Quick Start](#quick-start)
-  - [Android (Termux)](#android-termux)
-  - [Windows](#windows)
+  - [Windows One-Click Bundle / Source](#windows-one-click-bundle--source)
   - [Linux / macOS](#linux--macos)
   - [Docker Deployment](#docker-deployment)
-- [Obtaining & Importing Account Credentials (Cookies)](#obtaining--importing-account-credentials-cookies)
-- [Third-Party Client Setup Guide (NextChat / Cherry Studio)](#third-party-client-setup-guide-nextchat--cherry-studio--one-api)
+- [Account Credentials (Cookies) & Multi-Browser Pooling](#account-credentials-cookies--multi-browser-pooling)
+- [Client Setup & Network Access (LAN / Public IP / Domain)](#client-setup--network-access-lan--public-ip--domain)
 - [Configuration & Environment Variables](#configuration--environment-variables)
 - [API Usage Examples](#api-usage-examples)
   - [cURL](#curl)
-  - [Python SDK (google-genai)](#python-sdk-google-genai)
+  - [OpenAI Python SDK](#openai-python-sdk)
+  - [Google GenAI Python SDK](#google-genai-python-sdk)
   - [Function Calling](#function-calling)
 - [Web Management Console](#web-management-console)
 - [Development & Testing](#development--testing)
@@ -45,249 +44,230 @@
 
 ## Features
 
-| Feature | Description |
+| Module | Description |
 |---|---|
-| **Gemini API Compatibility** | Supports `/v1beta/...` endpoints including Thinking, multimodal inputs, function calling, image generation, TTS audio synthesis, and video generation |
-| **Dynamic Model Discovery** | Automatically synchronizes and discovers available models from upstream Google AI Studio |
-| **Multi-Account Rotation** | Manages multiple accounts with automatic failover, per-model 429 cooldown isolation, Pacific midnight reset, paid-tier preemption, and 7-minute periodic Cookie rotation (`RotateCookies`) |
-| **Runtime State Persistence** | Model usage statistics (`stats.json`) and account 429 cooldown & quota status (`rotator_state.json`) are automatically persisted to disk across restarts |
-| **Downstream Parameter Fault Tolerance** | `drop_unsupported_params` automatically drops unsupported safety categories (e.g. `HARM_CATEGORY_CIVIC_INTEGRITY`) and tools to prevent 400 errors |
-| **Multi-Account Probing** | Extracts and verifies sub-accounts (`u/0`, `u/1`...) automatically when importing a multi-session Cookie |
-| **Built-in Tools** | Supports official tools such as Google Search, Google Maps, URL Context, and Code Execution sandbox |
-| **Local WAA IPC Signing** | Browserless architecture powered by local Go `waa-signer` (SpiderMonkey 152) over multiplexed stdio NDJSON IPC, aligned with Firefox 152 User-Agent/headers and 5-stage 403 recovery |
-| **Web Management Console** | Built-in web dashboard for account management (groups, presets, text/JSON bundle imports), live request metrics, logging/dump controls, and `config.yaml` hot reloading |
+| **Dual Protocol (OpenAI + Gemini)** | Provides OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/images/generations`) alongside native Gemini `/v1beta/...` endpoints sharing the same account pool |
+| **Dedicated PG Sync Extension (`v2.1.0`)** | Replaces Playwright headless popups (often blocked by Google security checks) with a built-in Chrome/Edge MV3 extension scoped strictly to `*.google.com` and the local gateway |
+| **First-Run Risk Consent & Choice** | On first launch, `start.bat` / [launcher.ps1](scripts/launcher.ps1) explains permissions and asks consent before guiding Chrome or Edge installation; declining enters manual Cookie import mode |
+| **Multi-Browser & Multi-Profile Pooling** | Breaks the 10-Google-account-per-browser limit by running the extension across Chrome, Edge, and multiple browser profiles (`Default`, `Profile 1`, `Profile 2`…), isolating each into `Cookie Group #1 / #2 / #3…` by `instance_id` |
+| **Strict Sync vs. Import Boundary** | Background sync, keepalive, and `401` recovery strictly **update existing pool accounts only**; full multi-session probing (`u/0..u/N`) only adds new accounts when you trigger one-click import |
+| **Profile Launch Control & Instant Keepalive** | Toggle auto-launch per browser profile from the Web UI, rename profiles, view per-browser accounts, and apply updated keepalive intervals immediately to backend loops and connected extensions |
+| **Per-Model 429 Cooldown Isolation** | 429 limits isolate only the exhausted model family on that account while keeping other models active; daily quota reset defaults to `16:00 Asia/Shanghai` (configurable); network jitter retries without burning quota |
+| **Indigo Light / Dark Web Console** | 5-page Vue 3 console (Quota Overview, Accounts & Pool, Cookie Sync, Diagnostics/Logs, Settings) with instant persistent Day/Night theme switching |
+| **LAN / Public / Domain Ready** | Binds `0.0.0.0:8080` with proxy header support and CORS enabled for public API paths (`/v1/*`, `/v1beta/*`, `/health`); built-in LAN IP detection and Nginx / Caddy / Cloudflare Tunnel templates |
+| **Local WAA IPC Signing** | Lightweight local Go `waa-signer` daemon (SpiderMonkey 152) over stdio IPC with 5-stage 403 self-healing |
+
 > [!NOTE]
-> **Memory Footprint**: Operating completely browserless, resident memory is only ~35 - 50 MB with sub-second cold start, running smoothly even on lightweight mobile Termux environments or entry-level servers.
+> **Automatic Restart on Code Updates**: When a previous gateway process is already running on port `8080`, running `start.bat` again checks file timestamps under `src/aistudio_api` and automatically restarts stale processes.
+
+---
+
 ## Architecture & Documentation
 
-```
-┌────────────────────────────────────────────────────────┐
-│               Client (cURL / Python SDK)               │
-└───────────────────────────┬────────────────────────────┘
-                            │ /v1beta/models/...
-┌───────────────────────────▼────────────────────────────┐
-│              FastAPI HTTP Gateway (Port 8080)          │
-├───────────────────────────┬────────────────────────────┤
-│    Account Rotator        │    Chat & Wire Codec       │
-│  (Sticky & 429 Isolation) │   (Protobuf-JSON / WAA)    │
-└───────────────────────────┼────────────────────────────┘
-                            │ Proof Mint & HTTP/2 Stream
-┌───────────────────────────▼────────────────────────────┐
-│       Browserless WAA Engine (waa-signer via stdio IPC)│
-└───────────────────────────┬────────────────────────────┘
-                            │ HTTPS / RPC
-┌───────────────────────────▼────────────────────────────┐
-│         Google AI Studio (alkalimakersuite-pa)         │
-└────────────────────────────────────────────────────────┘
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│  Multiple Browsers / Profiles (Chrome / Edge Profile 1, 2, 3...)     │
+│  [AI Studio PG Cookie Sync v2.1.0] ---> /pool/extension/sync         │
+└───────────────────────────────────────┬──────────────────────────────┘
+                                        │ Update-only / Explicit Import-All
+┌───────────────────────────────────────▼──────────────────────────────┐
+│  Clients (Cherry Studio / SillyTavern / NextChat / cURL / SDKs)      │
+│  OpenAI (/v1/*)  &  Gemini (/v1beta/*)   <-- LAN / Public / HTTPS    │
+└───────────────────────────────────────┬──────────────────────────────┘
+                                        │
+┌───────────────────────────────────────▼──────────────────────────────┐
+│                 FastAPI HTTP Gateway (Port 8080)                     │
+├──────────────────────────────────┬───────────────────────────────────┤
+│  Sticky Account & Model Rotator  │  Dual Codec (OpenAI + Wire/WAA)   │
+└──────────────────────────────────┼───────────────────────────────────┘
+                                   │ Proof Mint IPC
+┌──────────────────────────────────▼───────────────────────────────────┐
+│        Local WAA Signer Daemon (waa-signer / SpiderMonkey 152)       │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │ HTTPS / RPC
+┌──────────────────────────────────▼───────────────────────────────────┐
+│              Google AI Studio (alkalimakersuite-pa)                  │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-Technical reference documentation:
+Project documentation:
 
-- [System Architecture Specification (ARCHITECTURE.md)](./docs/ARCHITECTURE.md): Layered architecture, request lifecycle, wire codec, and concurrency model.
-- [Wire Protocol Reverse Engineering Specification (WIRE_SPECIFICATION.md)](./docs/WIRE_SPECIFICATION.md): Protobuf-JSON array mappings, field indices, multimodal Part structures, and Schema encoding.
-- [BotGuard Verification Chain (BOTGUARD_VERIFICATION_CHAIN.md)](./docs/BOTGUARD_VERIFICATION_CHAIN.md): WAA challenge handshake, content hashing, snapshot signing, and upstream validation.
-- [WAA VM Architecture & Signing Specification (WAA_VM_ARCHITECTURE.md)](./docs/WAA_VM_ARCHITECTURE.md): Polymorphic instruction set, 5-stage ARX stream key derivation, DOM probes, and `!proof` TLV schema.
-- [Agent & Engineering Conventions (AGENT.md)](./AGENT.md): Strict type specifications, testing standards, and development guidelines.
+- [Network Access Guide (LAN / Public IP / Domain HTTPS)](./docs/NETWORK_ACCESS_GUIDE.md)
+- [Pool & OpenAI Dual-Protocol Notes](./docs/POOL_AND_OPENAI.md)
+- [System Architecture](./docs/ARCHITECTURE.md)
+- [Wire Codec Specification](./docs/WIRE_SPECIFICATION.md)
+- [BotGuard Verification Chain](./docs/BOTGUARD_VERIFICATION_CHAIN.md)
+- [WAA VM Architecture](./docs/WAA_VM_ARCHITECTURE.md)
 
 ---
 
 ## Quick Start
 
-Except for Docker, all native platforms use a unified one-command installer and launcher that automatically configures Python 3.11+, `uv`, Go, Zig, SpiderMonkey static libraries, and builds `waa-signer`.
-
-### Android (Termux)
+### Windows One-Click Bundle / Source
 
 > [!TIP]
-> **Download Notice**: Always install Termux from [F-Droid](https://f-droid.org/packages/com.termux/) or [GitHub Releases](https://github.com/termux/termux-app/releases). **Do NOT install from the Google Play Store** (the Play Store build is obsolete and will produce repository update errors).
+> **Path Tip**: Extract or clone into a clean path without special characters (e.g. `D:\aistudio-api`), then double-click **`start.bat`** to open the interactive PowerShell launcher.
 
-Open Termux and run:
+- **One-Click Bundle** (pre-built `waa-signer.exe` included): Double-click **`start.bat`** directly; it sets up `.venv` and dependencies automatically on first run.
+- **From GitHub Source**:
 
-```bash
-pkg update -y && pkg install -y git
-git clone https://github.com/DeconstructedCube/aistudio-api.git
-cd aistudio-api
-bash install.sh
-bash start.sh
-```
-
-Once started:
-1. Open your phone's browser and go to **`http://localhost:8080`** to access the Web Console;
-2. Follow the [Cookie Import Guide](#obtaining--importing-account-credentials-cookies) below to import your credentials;
-3. **Background Persistence Tip**: Pull down Android's notification bar, tap `Acquire Wakelock` on Termux's notification, and disable battery optimization for Termux in phone system settings.
-
----
-
-### Windows
-
-Recommended: [Git](https://git-scm.com/) installed (or download and extract the repository ZIP).
-
-Double-click **`install.bat`** (or run `.\install.bat`) to set up dependencies and compile `waa-signer.exe` automatically, then double-click **`start.bat`** (or run `.\start.bat`) to launch:
-
-```bat
-git clone https://github.com/DeconstructedCube/aistudio-api.git
-cd aistudio-api
+```powershell
+git clone https://github.com/sitingge/gereng-aituchuang.git
+cd gereng-aituchuang
 .\install.bat
 .\start.bat
 ```
 
-Open **`http://localhost:8080`** in your browser to access the Web Console.
+If Zig downloads are slow in your network environment, build `waa-signer` with the offline mirror script first:
+
+```powershell
+.\scripts\build-signer-offline.ps1
+.\start.bat
+```
+
+Helper batch scripts in the root directory:
+- `start.bat`: Start/restart gateway, launch enabled browser profiles to Google PG, and open the Web Console.
+- `停止服务.bat` / `设置开机自启.bat` / `取消开机自启.bat` / `创建桌面快捷方式.bat`: Stop service, Windows startup toggle, and desktop shortcut creation.
+
+Open **`http://localhost:8080`** to access the Web Console.
 
 ---
 
 ### Linux / macOS
 
 ```bash
-git clone https://github.com/DeconstructedCube/aistudio-api.git
-cd aistudio-api
+git clone https://github.com/sitingge/gereng-aituchuang.git
+cd gereng-aituchuang
 bash install.sh
 bash start.sh
 ```
 
-> Useful flags: `bash install.sh --start` (launch right after build), `bash install.sh --proxy http://127.0.0.1:7890`, `bash install.sh --rebuild`.
-
-Open **`http://localhost:8080`** in your browser to access the Web Console.
+> Useful flags: `bash install.sh --start`, `bash install.sh --proxy http://127.0.0.1:7890`, `bash install.sh --rebuild`.
 
 ---
 
 ### Docker Deployment
 
-> [!NOTE]
-> The project's `Dockerfile` uses a multi-stage build that **automatically downloads dependencies and compiles** `waa-signer` inside the image. The container starts with the native local signing daemon enabled out of the box—no manual build steps required.
-
-```bash
-docker run -d \
-  --name aistudio-api \
-  --restart unless-stopped \
-  -p 8080:8080 \
-  -v aistudio-api-data:/app/data \
-  ghcr.io/deconstructedcube/aistudio-api:latest
-```
-Or run with Docker Compose:
-
 ```bash
 docker compose up -d
 ```
-Open **`http://localhost:8080`** in your browser to access the Web Console.
+
+Open **`http://localhost:8080`**; runtime data persists in `data/`.
 
 ---
 
-## Obtaining & Importing Account Credentials (Cookies)
+## Account Credentials (Cookies) & Multi-Browser Pooling
 
-This service does not store your Google account password. It uses standard web session credentials with automated periodic Cookie rotation.
+The gateway never stores Google passwords. Session cookies are stored locally under `data/accounts/`.
 
-### Step 1: Obtain Google AI Studio Cookies
+### Option A: Dedicated Browser Extension Sync (Recommended)
+1. Accept extension setup during `start.bat` first run, select **Chrome** or **Edge**, and load the unpacked **`extension/`** directory.
+2. Sign in to Google and open [Google AI Studio](https://aistudio.google.com/prompts/new_chat).
+3. Visit **`http://localhost:8080/cookies`** (or `/accounts`) and click **"一键导入所有 Cookie"** to automatically probe `u/0..u/N` sub-accounts, emails, and tiers (`Free` / `Pro` / `Ultra`).
+4. **Scale beyond 10 accounts**: Create additional Edge/Chrome browser profiles, load the same **`extension/`** directory, sign in with another batch of Google accounts, and import them via the profile card in `/cookies` into separate Credential Groups (`#2`, `#3`…).
 
-1. Visit and log in to [Google AI Studio](https://aistudio.google.com/) in your browser, ensuring you can reach the chat workspace;
-2. Install the free **Cookie-Editor** browser extension (available on Chrome Web Store, Edge Add-ons, or Firefox Add-ons);
-3. On the `aistudio.google.com` tab, click the Cookie-Editor extension icon;
-4. Click **Export** in the bottom-right and select **Export as JSON** (or Export as Header); the data is automatically copied to your clipboard.
-
-### Step 2: Import into Web Console
-
-1. Access the Web Console (default `http://localhost:8080`);
-2. Click **Accounts** in the left sidebar;
-3. Click **"+ Import Credentials"** in the top right;
-4. Paste your clipboard data into the input box and click **Confirm Import**;
-5. The service will automatically test connectivity and probe any multi-login sub-accounts (`u/0`, `u/1`...) to register them for load balancing.
+### Option B: Manual Cookie Import
+Export `aistudio.google.com` cookies as JSON using Cookie-Editor and paste them into **Accounts** in the Web Console.
 
 ---
 
-## Third-Party Client Setup Guide (NextChat / Cherry Studio / One API)
+## Client Setup & Network Access (LAN / Public IP / Domain)
+
+CORS is enabled for public API paths (`/v1/*`, `/v1beta/*`, `/health`) while admin routes (`/pool/*`) only permit local browser extension origins.
+
+| Client Type | Protocol | Base URL | Auth Header |
+|---|---|---|---|
+| **Cherry Studio / SillyTavern / NextChat / ChatBox** | **OpenAI-Compatible** | `http://<host>:8080/v1`<br/>or `https://your-domain/v1` | `Authorization: Bearer <API_KEY>` |
+| **Google GenAI SDK / Gemini Clients** | **Google Gemini** | `http://<host>:8080`<br/>or `https://your-domain` | `x-goog-api-key` or `?key=` |
 
 > [!WARNING]
-> **Strictly Gemini Protocol Required**!
-> This project is a dedicated reverse proxy strictly adhering to the Google Gemini API specification. It **does NOT provide OpenAI-compatible routes** (such as `/v1/chat/completions`). In all third-party clients, you MUST select **Google Gemini** (or **Gemini**) as the model provider type.
+> **Security Notice Before Exposing Publicly**: By default, `api_keys: []` in [config.yaml](config.yaml) and `AISTUDIO_WEB_PASSWORD` is unset. Always configure API keys and `AISTUDIO_WEB_PASSWORD` before opening firewall/router ports or attaching a public domain. See [docs/NETWORK_ACCESS_GUIDE.md](docs/NETWORK_ACCESS_GUIDE.md) or **Settings -> API Keys & Client Access** in the Web UI.
 
-| Setting | Value | Description |
-|---|---|---|
-| **Provider / Model Type** | **Google Gemini** | Do NOT select OpenAI or custom OpenAI formats |
-| **API Base URL** | `http://localhost:8080` | If the client mandates a version prefix, enter `http://localhost:8080/v1beta` |
-| **API Key** | Any string (e.g. `aistudio-api`) | If `api_keys` is not set in `config.yaml`, any non-empty string works; otherwise enter your configured key |
-| **Supported Models** | `gemini-3.7-flash`<br/>`gemini-3.8-flash`<br/>`gemini-4-argon`<br/>`gemini-3.1-flash-image` | Supports all active models discovered dynamically from Google AI Studio |
+---
 
 ## Configuration & Environment Variables
 
-Open `http://localhost:8080` in your browser to access the Web Console.
+Settings in [config.yaml](config.yaml) can be edited and hot-reloaded in the Web Console. Common environment variables:
 
-### Environment Variables
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `AISTUDIO_PORT` | int | `8080` | HTTP service listening port |
-| `AISTUDIO_WEB_PASSWORD` | string | `""` | Web Console access password (also checks `AISTUDIO_ADMIN_PASSWORD`) |
-| `AISTUDIO_PROXY` | string | `""` | Outbound proxy URL (`http://`, `https://`, or `socks5://`) |
-| `AISTUDIO_DATA_DIR` | string | `data/` | Main data directory for persistent files (`/app/data` in Docker) |
-| `AISTUDIO_ACCOUNTS_DIR` | string | `data/accounts` | Directory for storing account credentials |
-| `AISTUDIO_STATS_FILE` | string | `data/stats.json` | Persistent storage file for model usage metrics |
-| `AISTUDIO_ROTATOR_STATE_FILE` | string | `data/rotator_state.json` | Persistent storage file for account 429 cooldowns and dispatch states |
-| `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | Path to model rules and default tools configuration YAML |
-| `AISTUDIO_PERSIST_STATS` | bool | `true` | Persist request and token usage metrics across service restarts |
-| `AISTUDIO_PERSIST_ROTATOR` | bool | `true` | Persist account 429 rate limit dates & cooldowns across restarts |
-| `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-3.7-flash` | Default text model |
-| `AISTUDIO_TIMEZONE` | string | Auto | Wire protocol timezone (`America/Los_Angeles` by default) |
-| `AISTUDIO_DUMP_REQUESTS` | bool | `false` | Dump API request/response exchanges to console logs (enabled via `DEBUG=1`) |
-| `AISTUDIO_DUMP_FILE` | bool | `false` | Dump request/response exchanges to individual disk files |
-| `AISTUDIO_DUMP_DIR` | string | `dumps/` | Target directory for dumped exchange files |
+| `AISTUDIO_PORT` | int | `8080` | HTTP listening port (bound to `0.0.0.0`) |
+| `AISTUDIO_WEB_PASSWORD` | string | `""` | Web console password (`AISTUDIO_ADMIN_PASSWORD` alias); also set in the extension popup when enabled |
+| `AISTUDIO_PROXY` | string | `""` | Outbound proxy (`http://`, `https://`, `socks5://`) |
+| `AISTUDIO_DATA_DIR` | string | `data/` | Persistent state directory (`accounts/`, `browser_instances.json`, `launcher_prefs.json`, `gateway.log`, `errors.jsonl`) |
+| `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | Main configuration file path |
+| `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-flash-latest` | Default fallback model |
+| `AISTUDIO_DUMP_REQUESTS` | bool | `false` | Dump upstream request/response payloads (`DEBUG=1`) |
 
 ---
 
 ## API Usage Examples
 
-Supported authentication methods:
-- Query param: `?key=YOUR_API_KEY`
-- Header: `x-goog-api-key: YOUR_API_KEY`, `x-api-key: YOUR_API_KEY`, or `Authorization: Bearer YOUR_API_KEY`
-
 ### cURL
 
 <details>
-<summary><b>1. List Models</b></summary>
+<summary><b>1. OpenAI Chat Completions (POST /v1/chat/completions)</b></summary>
 
 ```bash
-curl http://localhost:8080/v1beta/models \
-  -H "x-goog-api-key: your-api-key"
-```
-</details>
-
-<details>
-<summary><b>2. Generate Content (Non-streaming)</b></summary>
-
-```bash
-curl http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent \
-  -H "x-goog-api-key: your-api-key" \
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer your-api-key" \
   -H "Content-Type: application/json" \
   -d '{
-    "contents": [
-      {
-        "role": "user",
-        "parts": [{"text": "Explain quantum computing in one sentence."}]
-      }
-    ]
+    "model": "gemini-3.8-flash",
+    "messages": [{"role": "user", "content": "Introduce yourself in one sentence."}],
+    "stream": false
   }'
 ```
 </details>
 
 <details>
-<summary><b>3. Stream Generate Content (SSE)</b></summary>
+<summary><b>2. Native Gemini GenerateContent (POST /v1beta/models/...:generateContent)</b></summary>
 
 ```bash
-curl http://localhost:8080/v1beta/models/gemini-3.7-flash:streamGenerateContent?alt=sse \
+curl http://127.0.0.1:8080/v1beta/models/gemini-3.8-flash:generateContent \
   -H "x-goog-api-key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{
-    "contents": [
-      {
-        "role": "user",
-        "parts": [{"text": "Explain how Python asyncio works."}]
-      }
-    ]
+    "contents": [{"role": "user", "parts": [{"text": "Explain quantum computing briefly."}]}]
+  }'
+```
+</details>
+
+<details>
+<summary><b>3. Native Gemini Streaming (Server-Sent Events)</b></summary>
+
+```bash
+curl http://127.0.0.1:8080/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse \
+  -H "x-goog-api-key: your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "contents": [{"role": "user", "parts": [{"text": "How do Python coroutines work?"}]}]
   }'
 ```
 </details>
 
 ---
 
-### Python SDK (google-genai)
+### OpenAI Python SDK
 
-Using the official `google-genai` Python SDK:
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key="your-api-key",
+)
+
+response = client.chat.completions.create(
+    model="gemini-3.8-flash",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(response.choices[0].message.content)
+```
+
+---
+
+### Google GenAI Python SDK
 
 ```python
 from google import genai
@@ -296,22 +276,13 @@ client = genai.Client(
     api_key="your-api-key",
     http_options={
         "api_version": "v1beta",
-        "base_url": "http://localhost:8080",
+        "base_url": "http://127.0.0.1:8080",
     },
 )
 
-# 1. Streaming response
-response = client.models.generate_content_stream(
-    model="gemini-3.7-flash",
-    contents="What is reactive programming?",
-)
-for chunk in response:
-    print(chunk.text, end="", flush=True)
-
-# 2. Non-streaming response
 result = client.models.generate_content(
-    model="gemini-3.7-flash",
-    contents="Write a quicksort implementation in Python.",
+    model="gemini-3.8-flash",
+    contents="Write a quick sort algorithm in Python.",
 )
 print(result.text)
 ```
@@ -328,28 +299,19 @@ client = genai.Client(
     api_key="your-api-key",
     http_options={
         "api_version": "v1beta",
-        "base_url": "http://localhost:8080",
+        "base_url": "http://127.0.0.1:8080",
     },
 )
 
-# Tool declaration
 weather_tool = types.Tool(
     function_declarations=[
         types.FunctionDeclaration(
             name="get_current_weather",
-            description="Get real-time weather conditions for a given location",
+            description="Get current weather for a city",
             parameters=types.Schema(
                 type="OBJECT",
                 properties={
-                    "location": types.Schema(
-                        type="STRING",
-                        description="City name, e.g. 'San Francisco' or 'Tokyo'",
-                    ),
-                    "unit": types.Schema(
-                        type="STRING",
-                        enum=["celsius", "fahrenheit"],
-                        description="Temperature unit",
-                    ),
+                    "location": types.Schema(type="STRING", description="City name, e.g. 'Beijing'"),
                 },
                 required=["location"],
             ),
@@ -358,71 +320,63 @@ weather_tool = types.Tool(
 )
 
 response = client.models.generate_content(
-    model="gemini-3.7-flash",
-    contents="What is the weather in Tokyo right now?",
+    model="gemini-3.8-flash",
+    contents="What is the weather in Hangzhou today?",
     config=types.GenerateContentConfig(tools=[weather_tool]),
 )
-
 if response.function_calls:
     for call in response.function_calls:
-        print(f"Tool called: {call.name}")
-        print(f"Arguments: {call.args}")
+        print(call.name, call.args)
 ```
 
 ---
 
 ## Web Management Console
 
-The service includes a built-in static Web Console served at `http://localhost:8080`:
+Served directly at `http://localhost:8080` with an indigo palette and instant Day/Night theme toggle:
 
-- **Dashboard**: Real-time view of service health, per-model request stats, success rates, and rate-limit cooldown status.
-- **Accounts**: Import Cookie credentials (single text or bundle files), auto-probe multiple accounts, organize groups and one-click presets, switch the active account, or reset rate limits.
-- **Settings**: Online editor for `config.yaml` with instant hot-reloading, local WAA IPC signer status, API key management, and dynamic log/dump settings.
-- **Access Control**: Enable authentication by setting `AISTUDIO_WEB_PASSWORD`.
+- **Model Quota Overview (`/`)**: Progress bars and remaining/total request counts per model, reset countdown editor, and one-click model variant copy.
+- **Accounts & Pool (`/accounts`)**: Accounts grouped by `Cookie Credential Group` and source browser profile, bulk toggle/clear-cooldown, and one-click browser Cookie import.
+- **Cookie Sync (`/cookies`)**: Multi-browser/profile status cards, per-profile auto-launch switch & rename, single-profile import, and instant keepalive interval settings.
+- **Diagnostics (`/diagnostics`)**: Live backend logs (`data/gateway.log`), persisted error records (`data/errors.jsonl`), and request activity feed.
+- **Settings (`/settings`)**: API Key manager, LAN/Public/Domain setup assistant, enhancement toggles, live model probing, and visual `config.yaml` editor.
 
 ---
 
 ## Development & Testing
 
-Frontend code is located in `web/` (Vue 3 + TypeScript + Vite + Tailwind CSS):
+Frontend (`web/`):
 
-```bash
+```powershell
 cd web
-bun install
-bun run dev          # Start local Vite dev server (localhost:3000 -> 8080)
-bun run type-check   # Run TypeScript type check
-bun run lint         # Run ESLint check
-bun run build        # Build production assets into src/aistudio_api/static
+npx vue-tsc -b
+npx vite build
 ```
 
-Python quality checks and tests:
+Backend lint & tests:
 
-```bash
-# Run code style & lint check
-uv run ruff check .
-# Run static type checking
-uv tool run pyright src tests
-# Run Python test suite
-uv run pytest
-# Run Go WAA signer unit tests
-bash waa-signer/build.sh --test
+```powershell
+uv run --with ruff ruff check .
+uv run --with pytest --with pytest-asyncio --python .venv\Scripts\python.exe python -m pytest -q tests/unit
 ```
 
 ---
 
 ## Credits & Acknowledgments
 
-During reverse engineering, attestation protocol analysis, and gateway implementation, this project referenced and built upon the following open-source projects and community works:
+This project builds upon and references the following open-source projects:
 
-- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**: Provided the embedded SpiderMonkey 152 runtime and Firefox 152 DOM / WebIDL host environment implementation, along with the uTLS transport stack design. The standalone `waa-signer` module is extracted and adapted from its core logic.
-- **[Lianues/aistudio-pg-bridge](https://github.com/Lianues/aistudio-pg-bridge)**: Pioneered the lightweight browserless WAA proof signing service concept and established the `/v1/proof/mint` API interface specification.
-- **[spinsnow](https://waa.spinsnow.fun)**: Provided a public, stable Node.js VM WAA attestation relay service.
-- **[Camoufox](https://github.com/daijro/camoufox)** & **[go-browserforge](https://github.com/brainplusplus/go-browserforge)**: Provided real-world browser fingerprint datasets and anti-fingerprinting generation algorithms.
+- **[DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api)** (MIT License): Upstream foundation providing the FastAPI proxy core, Wire codec, account rotation skeleton, and `waa-signer` integration.
+- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**: Embedded SpiderMonkey 152 runtime, Firefox 152 DOM/WebIDL host environment, and uTLS transport design adapted into `waa-signer`.
+- **[Lianues/aistudio-pg-bridge](https://github.com/Lianues/aistudio-pg-bridge)**: Browserless WAA proof signing architecture and `/v1/proof/mint` interface design.
+- **[spinsnow](https://waa.spinsnow.fun)**: Public Node.js VM WAA attestation reference.
+- **[Camoufox](https://github.com/daijro/camoufox)** & **[go-browserforge](https://github.com/brainplusplus/go-browserforge)**: Browser fingerprint datasets and anti-fingerprinting algorithms.
+- **[Cookie-Editor](https://github.com/Moustachauve/cookie-editor)**: Inspiration for the dedicated Google AI Studio Cookie extraction format used by the bundled MV3 extension.
 
 ---
 
 ## License
 
-This project is licensed under the [MIT License](./LICENSE).
+This project is licensed under the **[MIT License](./LICENSE)**.
 
-This repository is a derivative of [DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api). The upstream copyright notice is preserved as required by the MIT License; modifications in this repository are copyright their respective authors. See [NOTICE](./NOTICE) for attribution details.
+This repository is a derivative work of [DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api). The upstream copyright notice is preserved as required by the MIT License, and modifications in this repository are copyright their respective authors. See [NOTICE](./NOTICE) for full attribution details.

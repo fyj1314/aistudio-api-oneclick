@@ -13,6 +13,10 @@
   同时提供 <b>OpenAI 兼容接口（/v1/*）</b> 与 <b>Google Gemini 原生接口（/v1beta/*）</b>，内置专用 PG Cookie 同步扩展与昼夜双主题 Web 控制台。
 </p>
 
+<p align="center">
+  <a href="./README_EN.md">English Documentation</a>
+</p>
+
 ---
 
 ## 目录
