@@ -50,22 +50,21 @@ cookie_keepalive:
   refresh_on_expired: true # 账号遇到 401 时先尝试续期再判定失效
 
 enhancements:
+  # 抗截断：给模型加一个「正文出口」工具（output_text.content），让它把整轮内容
+  # 一次性塞进函数参数，网关再解包成正文——单次请求、不续写。
+  # 只对显式点名的 -抗截断 变体生效，-流式 / -假流式 / 基础名一个字节都不改。
   anti_truncation:
     enabled: true
-    mode: tool_output
-    tool_name: reply
-    max_rounds: 0
-    continue_prompt: 请紧接着上文被截断的位置继续输出，不要重复已经写过的内容，也不要添加任何解释。
+    tool_name: output_text
     ignore_client_max_tokens: true
-    thinking_level: ""
   fake_stream:
     enabled: false
     chunk_chars: 16
     chunk_delay_ms: 0
   model_list:
-    chat_only: true
-    include_base: false
-    max_entries: 60
+    chat_only: false
+    include_base: true
+    max_entries: 0
 paid_model_rules:
   ultra_required:
     contains:

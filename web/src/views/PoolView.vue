@@ -1666,7 +1666,7 @@ const curlExample = computed(() => {
               <Wand2 class="w-4 h-4 text-brand-600" /> 网关增强（抗截断 / 假流式）
             </div>
             <p class="mt-1 text-[11px] text-gray-500">
-              上游把思维链也算进 maxOutputTokens，正文常被截断。抗截断＝让模型把正文写进 output_text 函数参数、网关解包成正文：单次请求、不续写。
+              上游把思维链也算进 maxOutputTokens，正文常被截断。抗截断＝给模型一个唯一的正文出口（output_text.content），把整轮内容塞进函数参数、网关解包成正文：单次请求、不续写。只对 -抗截断 生效。
             </p>
           </div>
           <Button variant="primary" size="md" :loading="savingEnh" @click="saveEnhancements">
@@ -1678,28 +1678,16 @@ const curlExample = computed(() => {
         <div class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
           <div class="rounded-xl border border-gray-200/80 p-3">
             <label class="flex items-center justify-between gap-2 text-xs font-semibold text-gray-800">
-              <span>抗截断（自动续写）</span>
+              <span>抗截断（单次完整响应）</span>
               <input v-model="enh.anti_truncation.enabled" type="checkbox" class="h-4 w-4 cursor-pointer accent-brand-500">
             </label>
             <div class="mt-2 space-y-2 text-[11px] text-gray-600">
-              <label class="flex items-center justify-between gap-2">
-                <span>续写方式</span>
-                <select v-model="enh.anti_truncation.mode" class="w-28 rounded border border-gray-200 px-2 py-1">
-                  <option value="tool_output">工具输出（不续写）</option>
-                  <option value="text">文本续写</option>
-                </select>
-              </label>
-              <label class="flex items-center justify-between gap-2">
-                <span>文本续写轮数（仅 text）</span>
-                <input v-model.number="enh.anti_truncation.max_rounds" type="number" min="0" max="10" class="w-20 rounded border border-gray-200 px-2 py-1 text-right font-mono">
-              </label>
+              <p class="text-gray-500">
+                一次请求取回上游完整响应，不注入工具、不续写；客户端要流式时由网关合成 SSE。
+              </p>
               <label class="flex items-center justify-between gap-2">
                 <span>忽略客户端 max_tokens</span>
                 <input v-model="enh.anti_truncation.ignore_client_max_tokens" type="checkbox" class="h-4 w-4 cursor-pointer accent-brand-500">
-              </label>
-              <label class="block">
-                <span class="block text-gray-500">续写提示词</span>
-                <input v-model="enh.anti_truncation.continue_prompt" type="text" class="mt-1 w-full rounded border border-gray-200 px-2 py-1">
               </label>
             </div>
           </div>
@@ -1727,7 +1715,7 @@ const curlExample = computed(() => {
               <div class="mt-1 space-y-0.5">
                 <div><code class="font-mono">模型名-流式</code>：真流式（上游 SSE 直通，首包快）</div>
                 <div><code class="font-mono">模型名-假流式</code>：假流式（上游取全量后网关切片推 SSE）</div>
-                <div><code class="font-mono">模型名-抗截断</code>：抗截断（正文走 output_text 函数参数，一次性输出）</div>
+                <div><code class="font-mono">模型名-抗截断</code>：抗截断（正文塞进 output_text 函数参数，一次性完整输出）</div>
               </div>
               <div class="mt-1 text-gray-500">
                 兜底模型 <code class="font-mono">{{ aliasInfo?.fallback || 'gemini-flash-latest' }}</code>，

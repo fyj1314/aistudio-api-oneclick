@@ -1,9 +1,12 @@
-"""网关增强能力：抗截断（自动续写）与假流式（伪 SSE）。
+"""网关增强能力：抗截断（正文塞进函数参数）与假流式（伪 SSE）。
 
-* 抗截断：上游命中 ``MAX_TOKENS`` 时，把已产出的内容当作助手历史，再追加一条
-  「继续」指令重新请求，直到拿到正常结束或达到轮数上限，最后把多轮文本拼成一份结果。
-* 假流式：上游用非流式拿到完整结果，再由网关按固定长度切片、以 SSE 逐块推送，
-  用于「必须 stream=true 才肯用」的客户端，同时天然获得抗截断与稳定重试。
+* 抗截断：借鉴「创世回廊 · 抗截断」这类酒馆脚本的做法——给上游加一个**唯一的正文出口工具**
+  （默认 ``output_text``，参数 ``content: STRING``），要求模型把整轮要展示给用户的内容
+  一次性塞进这个函数参数里；网关再把参数解包成普通正文，函数调用本身不外泄。
+  函数参数是独立字段，不受正文长度截断的影响，因此**单次请求就够，不需要续写**。
+  只有模型名显式带 ``-抗截断``（或请求体点名 ``anti_truncation``）时才注入，
+  ``-流式`` / ``-假流式`` / 基础名的请求一个字节都不改。
+* 假流式：上游用非流式拿到完整结果，再由网关切片、以 SSE 逐块推送。
 
 两者都可通过 config.yaml ``enhancements`` 段、单次请求字段、以及模型名后缀
 （``-nt`` / ``-fake`` / ``-nt-fake`` / ``-no-nt`` / ``-no-fake``）控制。
@@ -11,12 +14,11 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 
 from aistudio_api.api.response_models import (
-    GeminiCandidateResponse,
-    GeminiContentResponse,
     GeminiGenerateContentResponse,
     GeminiPartResponse,
     GeminiUsageMetadata,
@@ -27,31 +29,54 @@ logger = get_logger("enhancements")
 
 # 模型名后缀 → 能力开关（从右往左剥离，可叠加；中文后缀为主，英文后缀保留兼容）
 MODEL_SUFFIX_FLAGS: dict[str, dict[str, bool]] = {
-    # 中文（对外展示与兼容后缀）
-    "-流式": {"fake_stream": False, "force_stream": True, "anti_truncation": False},
-    "-假流式": {"fake_stream": True, "force_stream": False, "anti_truncation": False},
-    "-抗截断": {"anti_truncation": True, "fake_stream": False, "force_stream": True},
-    "[防截断]": {"anti_truncation": True, "fake_stream": False, "force_stream": True},
+    # 中文（对外展示）
+    "-流式": {"fake_stream": False, "force_stream": True},
+    "-假流式": {"fake_stream": True, "force_stream": False},
+    "-抗截断": {"anti_truncation": True},
     "-不抗截断": {"anti_truncation": False},
     # 英文（兼容旧调用）
     "-nt": {"anti_truncation": True},
     "-no-nt": {"anti_truncation": False},
     "-fake": {"fake_stream": True},
     "-no-fake": {"fake_stream": False},
-    "-stream": {"fake_stream": False, "force_stream": True, "anti_truncation": False},
+    "-stream": {"fake_stream": False, "force_stream": True},
     "-no-stream": {"force_stream": False},
 }
 
 # 对外暴露的模型变体（模型列表里每个对话模型生成三条，后缀用中文）
 MODEL_VARIANTS: tuple[tuple[str, str, str], ...] = (
     ("流式", "流式", "真流式：上游 SSE 直通，首包快、适合聊天"),
-    ("假流式", "假流式", "假流式：上游非流式取全量，完成后一次性推给客户端"),
-    ("抗截断", "抗截断", "抗截断：通过轻量 reply 工具输出正文，保留合理长度上限与 1s 心跳保活"),
+    ("假流式", "假流式", "假流式：上游非流式取全量，网关切片成 SSE，稳定但首包慢"),
+    (
+        "抗截断",
+        "抗截断",
+        "抗截断：正文塞进函数参数一次性完整输出，单次请求、不续写",
+    ),
 )
 
-DEFAULT_CONTINUE_PROMPT = "请紧接着上文被截断的位置继续输出，不要重复已经写过的内容。"
-_MIN_SAFE_OUTPUT_TOKENS = 1024
-_VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+# 抗截断的「唯一正文出口」工具：模型把整轮内容写进 content 参数，网关再解包成正文。
+OUTPUT_TOOL_NAME = "output_text"
+
+TOOL_ONLY_REQUIREMENT = (
+    "每次调用工具时仅输出工具调用本身，禁止在工具外输出任何思考、确认、过渡语或解释文本。"
+)
+
+OUTPUT_TOOL_DESCRIPTION = (
+    "唯一的输出通道。必须且只能调用本工具一次，把这一轮要展示给用户的全部内容"
+    "（正文、草稿、标签、变量更新、总结等）一次性完整写进参数 content。"
+    f"{TOOL_ONLY_REQUIREMENT}"
+)
+
+OUTPUT_TOOL_PARAM_DESCRIPTION = (
+    "面向用户的完整回复。按对话里的写作与格式要求一次写完，"
+    "需要开头标签或首句时，第一个字符就是它，前面不要加任何说明。"
+)
+
+OUTPUT_TOOL_INSTRUCTION = (
+    "【输出通道】本轮回答必须通过 `{tool}` 工具提交：把全部内容写进它的 content 参数，"
+    "一次写完、不分片、不在工具之外重复或解释；"
+    "工具调用之外不要再输出任何文本，也不要在结尾追加总结。"
+)
 
 
 @dataclass(slots=True)
@@ -59,15 +84,15 @@ class EnhancementFlags:
     """一次请求实际生效的增强开关。"""
 
     anti_truncation: bool = True
-    # tool_output = 强制注入 reply/output_text 工具把正文写进参数；
-    # text = 截断后追加消息续写
-    mode: str = "tool_output"
-    tool_name: str = "reply"
-    max_rounds: int = 0
-    continue_prompt: str = DEFAULT_CONTINUE_PROMPT
-    # 仅在客户端 maxOutputTokens 过小 (< 1024) 时清空，避免正常上限 (如 4096) 被抹掉后翻倍耗时
+    # 是否由模型名后缀 / 请求体字段显式点名「抗截断」（见于 -抗截断 变体）。
+    # 只有显式点名时才注入正文工具、才把流式改走「上游整包 + 网关合成流」；
+    # 仅由配置默认值打开时，-流式 / -假流式 的请求一个字节都不改。
+    explicit_anti_truncation: bool = False
+    # 抗截断的正文出口工具名（函数参数 content 承载整轮回复）。
+    tool_name: str = OUTPUT_TOOL_NAME
+    # 抗截断开启时默认丢掉下游传入的 maxOutputTokens 上限，
+    # 因为上游把思维链也计入该上限，很容易「想完就没了」。
     drop_max_tokens: bool = True
-    thinking_level: str = ""
     fake_stream: bool = False
     force_stream: bool = False
     chunk_chars: int = 24
@@ -98,192 +123,121 @@ def _config_section() -> tuple[dict[str, object], dict[str, object]]:
 
 
 def apply_flags_to_request(req: object, flags: EnhancementFlags) -> object:
-    """按增强开关调整请求：仅放大过小的 maxOutputTokens (<1024)，保留合理上限以防翻倍耗时。
+    """按增强开关调整请求：只有显式点名抗截断时才丢掉客户端 maxOutputTokens。
 
-    同时支持为抗截断模式配置可选 thinking_level（当客户端未显式指定时生效）。
+    上游（AI Studio）会把思维链 token 计入 maxOutputTokens，客户端传 600 时
+    经常「思考完就没了」，表现为正文被截断。这里默认去掉该上限，让模型按上游
+    自己的长度预算一次写完；``-流式`` / ``-假流式`` / 基础名一律原样透传。
     """
-    if not flags.anti_truncation:
+    if (
+        not flags.anti_truncation
+        or not flags.explicit_anti_truncation
+        or not flags.drop_max_tokens
+    ):
         return req
-    from aistudio_api.api.schemas import GeminiGenerationConfig
-
     generation_config = getattr(req, "generationConfig", None)
-    updates: dict[str, object] = {}
-
-    if flags.drop_max_tokens and generation_config is not None:
-        max_out = getattr(generation_config, "maxOutputTokens", None)
-        if isinstance(max_out, int) and 0 < max_out < _MIN_SAFE_OUTPUT_TOKENS:
-            updates["maxOutputTokens"] = None
-
-    level = (flags.thinking_level or "").strip().lower()
-    if level in _VALID_THINKING_LEVELS:
-        has_explicit_thinking = (
-            getattr(req, "reasoningEffort", None) is not None
-            or (
-                generation_config is not None
-                and (
-                    getattr(generation_config, "thinkingConfig", None) is not None
-                    or getattr(generation_config, "reasoningEffort", None) is not None
-                )
-            )
-        )
-        if not has_explicit_thinking:
-            updates["reasoningEffort"] = level
-
-    if not updates:
-        return req
     if generation_config is None:
-        updated_gc = GeminiGenerationConfig(**updates)
-    else:
-        updated_gc = generation_config.model_copy(update=updates)
-    return req.model_copy(update={"generationConfig": updated_gc})
+        return req
+    if getattr(generation_config, "maxOutputTokens", None) is None:
+        return req
+    updated = generation_config.model_copy(update={"maxOutputTokens": None})
+    return req.model_copy(update={"generationConfig": updated})
 
 
-CONTINUE_TOOL_DESCRIPTION = (
-    "Continue outputting from where the previous turn approached the length limit."
-)
-
-OUTPUT_TOOL_DESCRIPTION = "Deliver the complete reply to the user."
-
-OUTPUT_TOOL_INSTRUCTION = (
-    "Deliver your entire reply by calling {tool}({param}=...). "
-    "Put the complete reply in {param}; write nothing outside the call."
-)
-
-OUTPUT_TOOL_WITH_TOOLS_INSTRUCTION = (
-    "Whenever you write to the user, deliver that entire text by calling {tool}({param}=...) "
-    "and write nothing outside the call. The other tools stay available; call them as usual whenever they are needed."
-)
-
-CONTINUE_TOOL_INSTRUCTION = (
-    "If the answer is too long to finish in one turn, call `{tool}` near the limit so the next turn continues seamlessly."
-)
-
-
-def _tool_param_name(tool_name: str) -> str:
-    return "text" if tool_name.strip() == "reply" else "content"
+def response_parts(resp: object) -> list[object]:
+    parts: list[object] = []
+    for candidate in getattr(resp, "candidates", []) or []:
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", []) or []:
+            parts.append(part)
+    return parts
 
 
 def _output_tool_declaration(name: str) -> dict[str, object]:
-    param_name = _tool_param_name(name)
     return {
         "name": name,
         "description": OUTPUT_TOOL_DESCRIPTION,
         "parameters": {
-            "type": "object",
+            "type": "OBJECT",
             "properties": {
-                param_name: {
-                    "type": "string",
-                    "description": "The full reply, nothing omitted.",
+                "content": {
+                    "type": "STRING",
+                    "description": OUTPUT_TOOL_PARAM_DESCRIPTION,
                 }
             },
-            "required": [param_name],
+            "required": ["content"],
         },
     }
+
+
+def _client_forbids_tools(tool_config: object) -> bool:
+    if isinstance(tool_config, dict):
+        calling = tool_config.get("functionCallingConfig") or tool_config.get(
+            "function_calling_config"
+        )
+        if isinstance(calling, dict):
+            return str(calling.get("mode") or "").upper() == "NONE"
+    return False
 
 
 def inject_output_tool(
     req: object, flags: EnhancementFlags
 ) -> tuple[object, str | None]:
-    """注入「正文走函数调用参数」的工具声明，返回 (新请求, 生效的工具名)。
+    """注入「正文塞进函数参数」的工具声明，返回 (新请求, 生效的工具名)。
 
-    不注入的情况（自动退回普通文本输出）：
-    - 抗截断关闭、模式不是 tool_output、或没配置工具名；
-    - 客户端把 toolConfig 设成 NONE（模型被禁止调用工具）；
-    - 已有同名声明。
+    只在模型显式点名抗截断、且客户端自己没有用工具时才注入：
+    - 抗截断关闭 / 未显式点名（``-流式``、``-假流式``、基础名）→ 原样返回；
+    - 客户端已声明 tools，或把 toolConfig 设成 NONE → 原样返回（不抢它的工具位）。
     """
-    mode = (flags.mode or "").strip().lower()
     if (
         not flags.anti_truncation
-        or mode not in ("tool_output", "tool")
+        or not flags.explicit_anti_truncation
         or not flags.tool_name
     ):
         return req, None
-    tool_config = getattr(req, "toolConfig", None)
-    if isinstance(tool_config, dict):
-        calling = tool_config.get("functionCallingConfig")
-        if (
-            isinstance(calling, dict)
-            and str(calling.get("mode") or "").upper() == "NONE"
-        ):
-            return req, None
+    if getattr(req, "tools", None):
+        logger.info("抗截断：客户端自带 tools，跳过正文工具注入")
+        return req, None
+    if _client_forbids_tools(getattr(req, "toolConfig", None)):
+        logger.info("抗截断：客户端禁用工具调用（toolConfig=NONE），跳过注入")
+        return req, None
 
     from aistudio_api.api.schemas import GeminiTool
 
-    tools = list(getattr(req, "tools", None) or [])
-    declaration = _output_tool_declaration(flags.tool_name)
-    for tool in tools:
-        decls = getattr(tool, "functionDeclarations", None)
-        if isinstance(decls, list) and any(
-            isinstance(item, dict) and item.get("name") == flags.tool_name
-            for item in decls
-        ):
-            return req, flags.tool_name
-
-    merged = False
-    for index, tool in enumerate(tools):
-        decls = getattr(tool, "functionDeclarations", None)
-        if isinstance(decls, list):
-            tools[index] = tool.model_copy(
-                update={"functionDeclarations": [*decls, declaration]}
-            )
-            merged = True
-            break
-    if not merged:
-        tools = [*tools, GeminiTool(functionDeclarations=[declaration])]
-
-    updates: dict[str, object] = {"tools": tools}
-    has_other_tools = not (
-        len(tools) == 1 and len(getattr(tools[0], "functionDeclarations", None) or []) == 1
-    )
-    if not isinstance(tool_config, dict):
-        if not has_other_tools:
-            updates["toolConfig"] = {
-                "functionCallingConfig": {
-                    "mode": "ANY",
-                    "allowedFunctionNames": [flags.tool_name],
-                }
+    name = flags.tool_name
+    tools = [GeminiTool(functionDeclarations=[_output_tool_declaration(name)])]
+    updates: dict[str, object] = {
+        "tools": tools,
+        # 尽力把模型往这个工具上收：只允许该函数名（AI Studio 的 wire 不传 mode，
+        # 真正的约束来自 toolConfig 白名单 + systemInstruction 的硬要求）。
+        "toolConfig": {
+            "functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": [name],
             }
-        else:
-            # 对齐 uncut-bridge：保留调用方自带工具的同时强制走工具通道，避免退回纯文本被跳过
-            updates["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+        },
+    }
     new_req = req.model_copy(update=updates)
-    logger.debug("已注入正文输出工具: %s", flags.tool_name)
-    return new_req, flags.tool_name
+    logger.debug("已注入正文输出工具: %s", name)
+    return new_req, name
 
 
 def inject_output_instruction(req: object, flags: EnhancementFlags) -> object:
-    """在 systemInstruction 末尾补一条简短的「正文走工具参数」规则（对照 uncut-bridge 精简词条）。"""
-    mode = (flags.mode or "").strip().lower()
+    """在 systemInstruction 末尾补一条「正文必须走工具参数」的规则。"""
     if (
         not flags.anti_truncation
-        or mode not in ("tool_output", "tool")
+        or not flags.explicit_anti_truncation
         or not flags.tool_name
     ):
         return req
     from aistudio_api.api.schemas import GeminiContent, GeminiPart
 
-    param_name = _tool_param_name(flags.tool_name)
-    tools = list(getattr(req, "tools", None) or [])
-    total_decls = sum(
-        len(getattr(t, "functionDeclarations", None) or []) for t in tools
-    )
-    template = (
-        OUTPUT_TOOL_WITH_TOOLS_INSTRUCTION
-        if total_decls > 1
-        else OUTPUT_TOOL_INSTRUCTION
-    )
-    text = template.format(tool=flags.tool_name, param=param_name)
+    text = OUTPUT_TOOL_INSTRUCTION.format(tool=flags.tool_name)
     current = getattr(req, "systemInstruction", None)
     if current is None:
         content = GeminiContent(role="system", parts=[GeminiPart(text=text)])
     else:
-        existing_parts = list(getattr(current, "parts", []) or [])
-        if any(
-            isinstance(getattr(p, "text", None), str) and text in getattr(p, "text", "")
-            for p in existing_parts
-        ):
-            return req
-        parts = [*existing_parts, GeminiPart(text=text)]
+        parts = [*list(getattr(current, "parts", []) or []), GeminiPart(text=text)]
         content = current.model_copy(update={"parts": parts})
     return req.model_copy(update={"systemInstruction": content})
 
@@ -293,20 +247,12 @@ def args_to_text(args: object) -> str:
     if isinstance(args, str):
         stripped = args.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
-            import json
-
             try:
                 parsed = json.loads(stripped)
             except Exception:
                 return args
             if isinstance(parsed, dict):
-                for key in ("content", "text", "answer", "output", "result", "message"):
-                    value = parsed.get(key)
-                    if isinstance(value, str) and value.strip():
-                        return value
-                for value in parsed.values():
-                    if isinstance(value, str) and value.strip():
-                        return value
+                return args_to_text(parsed)
             return args
         return args
     if isinstance(args, dict):
@@ -320,13 +266,20 @@ def args_to_text(args: object) -> str:
     return ""
 
 
-def response_output_text(resp: object, tool_name: str | None) -> str | None:
+def part_is_output_call(part: object, tool_name: str | None) -> bool:
+    if not tool_name:
+        return False
+    call = getattr(part, "functionCall", None)
+    return bool(call is not None and str(getattr(call, "name", "")) == tool_name)
+
+
+def output_tool_text(resp: object, tool_name: str | None) -> str | None:
     """取出模型写进正文工具参数的完整文本；没调用返回 None。"""
     if not tool_name:
         return None
     chunks: list[str] = []
     for part in response_parts(resp):
-        if not part_is_continue_call(part, tool_name):
+        if not part_is_output_call(part, tool_name):
             continue
         call = getattr(part, "functionCall", None)
         text = args_to_text(getattr(call, "args", None))
@@ -337,23 +290,24 @@ def response_output_text(resp: object, tool_name: str | None) -> str | None:
     return "".join(chunks)
 
 
-def apply_output_tool_result(resp: object, tool_name: str | None) -> object:
+def unwrap_output_tool(resp: object, tool_name: str | None) -> object:
     """把「正文工具调用」换成普通文本 part，客户端只会看到正文。
 
-    没有调用该工具时原样返回（模型不配合就直接用普通文本）。
+    模型没调用该工具时原样返回（它直接写正文的话一样能用）。
     """
     if not tool_name:
         return resp
-    tool_text = response_output_text(resp, tool_name)
+    tool_text = output_tool_text(resp, tool_name)
     if tool_text is None:
         return resp
+
+    from aistudio_api.api.response_models import GeminiContentResponse
 
     new_candidates = []
     for candidate in getattr(resp, "candidates", []) or []:
         content = getattr(candidate, "content", None)
         parts = list(getattr(content, "parts", []) or [])
-        kept = [part for part in parts if not part_is_continue_call(part, tool_name)]
-        # 保留模型在调用前的可见正文（一般是空的），再追加工具里的正文
+        kept = [part for part in parts if not part_is_output_call(part, tool_name)]
         preamble = "".join(
             str(getattr(part, "text", "") or "")
             for part in kept
@@ -361,19 +315,19 @@ def apply_output_tool_result(resp: object, tool_name: str | None) -> object:
         )
         text_all = (preamble + tool_text) if preamble.strip() else tool_text
         signature = ""
-        for part in kept:
-            if getattr(part, "thoughtSignature", None) and not getattr(
-                part, "text", None
+        for part in parts:
+            if part_is_output_call(part, tool_name) and getattr(
+                part, "thoughtSignature", None
             ):
                 signature = str(part.thoughtSignature)
                 break
-        from aistudio_api.api.response_models import GeminiPartResponse
-
-        rebuilt = [
-            part
-            for part in kept
-            if getattr(part, "text", None) and not getattr(part, "thought", False)
-        ]
+        if not signature:
+            for part in kept:
+                if getattr(part, "thoughtSignature", None) and not getattr(
+                    part, "text", None
+                ):
+                    signature = str(part.thoughtSignature)
+                    break
         rebuilt_text = GeminiPartResponse(
             text=text_all, thoughtSignature=signature or None
         )
@@ -388,11 +342,15 @@ def apply_output_tool_result(resp: object, tool_name: str | None) -> object:
             for part in kept
             if getattr(part, "thought", False) and getattr(part, "text", None)
         ]
-        new_parts = [*thoughts, *others, rebuilt_text] if rebuilt else [rebuilt_text]
+        new_parts = [*thoughts, *others, rebuilt_text]
         new_candidates.append(
             candidate.model_copy(
                 update={
-                    "content": content.model_copy(update={"parts": new_parts}),
+                    "content": (
+                        content.model_copy(update={"parts": new_parts})
+                        if content is not None
+                        else GeminiContentResponse(parts=new_parts)
+                    ),
                     "finishReason": "STOP",
                 }
             )
@@ -400,111 +358,6 @@ def apply_output_tool_result(resp: object, tool_name: str | None) -> object:
     if not new_candidates:
         return resp
     return resp.model_copy(update={"candidates": new_candidates})
-
-
-def _continue_tool_declaration(name: str) -> dict[str, object]:
-    return {
-        "name": name,
-        "description": CONTINUE_TOOL_DESCRIPTION,
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "resume_hint": {
-                    "type": "STRING",
-                    "description": "可选：下一步准备继续写什么（一句话），便于保持上下文连贯。",
-                }
-            },
-        },
-    }
-
-
-def inject_continue_tool(
-    req: object, flags: EnhancementFlags
-) -> tuple[object, str | None]:
-    """在请求里注入「继续生成」工具声明，返回 (新请求, 生效的工具名)。
-
-    以下情况不注入（自动退回 text 模式）：
-    - 抗截断关闭、或模式不是 tool；
-    - 客户端把 toolConfig 设成 NONE（模型被禁止调用工具）；
-    - 已有同名声明（避免重复）。
-    """
-    if not flags.anti_truncation or flags.mode != "tool" or not flags.tool_name:
-        return req, None
-    tool_config = getattr(req, "toolConfig", None)
-    if isinstance(tool_config, dict):
-        calling = tool_config.get("functionCallingConfig")
-        if (
-            isinstance(calling, dict)
-            and str(calling.get("mode") or "").upper() == "NONE"
-        ):
-            return req, None
-
-    from aistudio_api.api.schemas import GeminiTool
-
-    tools = list(getattr(req, "tools", None) or [])
-    declaration = _continue_tool_declaration(flags.tool_name)
-    for tool in tools:
-        decls = getattr(tool, "functionDeclarations", None)
-        if isinstance(decls, list) and any(
-            isinstance(item, dict) and item.get("name") == flags.tool_name
-            for item in decls
-        ):
-            return req, flags.tool_name
-
-    merged = False
-    for index, tool in enumerate(tools):
-        decls = getattr(tool, "functionDeclarations", None)
-        if isinstance(decls, list):
-            tools[index] = tool.model_copy(
-                update={"functionDeclarations": [*decls, declaration]}
-            )
-            merged = True
-            break
-    if not merged:
-        tools = [*tools, GeminiTool(functionDeclarations=[declaration])]
-
-    updates: dict[str, object] = {"tools": tools}
-    if not isinstance(tool_config, dict):
-        updates["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
-    new_req = req.model_copy(update=updates)
-    logger.debug("已注入继续生成工具: %s", flags.tool_name)
-    return new_req, flags.tool_name
-
-
-def inject_continue_instruction(req: object, flags: EnhancementFlags) -> object:
-    """在 systemInstruction 末尾补一句「长回答请调用继续工具」的协作规则。"""
-    if not flags.anti_truncation or flags.mode != "tool" or not flags.tool_name:
-        return req
-    from aistudio_api.api.schemas import GeminiContent, GeminiPart
-
-    text = CONTINUE_TOOL_INSTRUCTION.format(tool=flags.tool_name)
-    current = getattr(req, "systemInstruction", None)
-    if current is None:
-        content = GeminiContent(role="system", parts=[GeminiPart(text=text)])
-    else:
-        parts = [*list(getattr(current, "parts", []) or []), GeminiPart(text=text)]
-        content = current.model_copy(update={"parts": parts})
-    return req.model_copy(update={"systemInstruction": content})
-
-
-def part_is_continue_call(part: object, tool_name: str | None) -> bool:
-    if not tool_name:
-        return False
-    call = getattr(part, "functionCall", None)
-    return bool(call is not None and str(getattr(call, "name", "")) == tool_name)
-
-
-def response_parts(resp: object) -> list[object]:
-    parts: list[object] = []
-    for candidate in getattr(resp, "candidates", []) or []:
-        content = getattr(candidate, "content", None)
-        for part in getattr(content, "parts", []) or []:
-            parts.append(part)
-    return parts
-
-
-def response_continue_called(resp: object, tool_name: str | None) -> bool:
-    return any(part_is_continue_call(part, tool_name) for part in response_parts(resp))
 
 
 def response_visible_text(resp: object) -> str:
@@ -516,83 +369,33 @@ def response_visible_text(resp: object) -> str:
     return "".join(chunks)
 
 
-def response_continue_signature(resp: object, tool_name: str | None) -> str | None:
-    """取出「继续生成」函数调用携带的 thoughtSignature。
-
-    Gemini 要求回传历史里的 functionCall 必须带签名，否则直接 400：
-    ``Function call is missing a thought_signature in functionCall parts``。
-    所以合成续写回合时必须把模型自己那次调用留下的签名带上。
-    """
-    if not tool_name:
-        return None
-    for part in response_parts(resp):
-        if part_is_continue_call(part, tool_name):
-            signature = getattr(part, "thoughtSignature", None)
-            if signature:
-                return str(signature)
-    return None
-
-
-def build_continue_turns(
-    text: str, tool_name: str, thought_signature: str | None = None
-) -> tuple[object, object]:
-    """构造「模型调用继续工具 + 网关回执」这一对历史轮次。
-
-    ``thought_signature`` 必须来自模型自己那次 functionCall，否则上游 400。
-    """
-    from aistudio_api.api.schemas import (
-        GeminiContent,
-        GeminiFunctionCall,
-        GeminiFunctionResponse,
-        GeminiPart,
+def sum_usage(usages: list[GeminiUsageMetadata | None]) -> GeminiUsageMetadata:
+    """把多次调用的 token 用量累加成一份（续写/补发场景复用）。"""
+    prompt = candidates = thoughts = total = 0
+    cached: int | None = None
+    for usage in usages:
+        if usage is None:
+            continue
+        prompt += int(usage.promptTokenCount or 0)
+        candidates += int(usage.candidatesTokenCount or 0)
+        thoughts += int(usage.thoughtsTokenCount or 0)
+        total += int(usage.totalTokenCount or 0)
+        if usage.cachedContentTokenCount is not None:
+            cached = int(usage.cachedContentTokenCount) + (cached or 0)
+    if total == 0:
+        total = prompt + candidates
+    return GeminiUsageMetadata(
+        promptTokenCount=prompt,
+        candidatesTokenCount=candidates,
+        thoughtsTokenCount=thoughts,
+        totalTokenCount=total,
+        cachedContentTokenCount=cached,
     )
 
-    model_parts = []
-    if text:
-        model_parts.append(GeminiPart(text=text))
-    model_parts.append(
-        GeminiPart(
-            functionCall=GeminiFunctionCall(name=tool_name, args={}),
-            thoughtSignature=thought_signature,
-        )
-    )
-    user_turn = GeminiContent(
-        role="user",
-        parts=[
-            GeminiPart(
-                functionResponse=GeminiFunctionResponse(
-                    name=tool_name,
-                    response={
-                        "status": "continue",
-                        "instruction": "请接着上文继续输出，不要重复已写内容。",
-                    },
-                )
-            )
-        ],
-    )
-    return GeminiContent(role="model", parts=model_parts), user_turn
 
-
-def strip_continue_calls(resp: object, tool_name: str | None) -> object:
-    """把内部「继续生成」工具调用从最终响应里摘掉，避免泄漏给客户端。"""
-    if not tool_name:
-        return resp
-    changed = False
-    new_candidates = []
-    for candidate in getattr(resp, "candidates", []) or []:
-        content = getattr(candidate, "content", None)
-        parts = list(getattr(content, "parts", []) or [])
-        kept = [part for part in parts if not part_is_continue_call(part, tool_name)]
-        if len(kept) != len(parts):
-            changed = True
-        new_candidates.append(
-            candidate.model_copy(
-                update={"content": content.model_copy(update={"parts": kept})}
-            )
-        )
-    if not changed:
-        return resp
-    return resp.model_copy(update={"candidates": new_candidates})
+def response_text(resp: GeminiGenerateContentResponse) -> str:
+    """取一份完整响应里的可见正文（不含思维链）。"""
+    return response_visible_text(resp)
 
 
 # 非对话类模型（图片/语音/视频/音乐/研究类），列表里默认不展开也不列出
@@ -713,7 +516,12 @@ def resolve_flags(
     model_id: str | None = None,
     payload: dict[str, object] | None = None,
 ) -> EnhancementFlags:
-    """合并「配置默认值 → 模型名后缀 → 请求体字段」得到最终开关。"""
+    """合并「配置默认值 → 模型名后缀 → 请求体字段」得到最终开关。
+
+    抗截断的多轮续写已整体下线：``max_rounds`` / ``continue_prompt`` 这类旧键
+    不再生效（保留在 config.yaml 里也不报错）。现在只保留一件事——
+    显式点名 ``-抗截断`` 时把正文塞进 ``output_text`` 的函数参数，单次请求完成。
+    """
     at_cfg, fs_cfg = _config_section()
 
     def _bool(value: object) -> bool | None:
@@ -728,12 +536,9 @@ def resolve_flags(
 
     flags = EnhancementFlags(
         anti_truncation=bool(at_cfg.get("enabled", True)),
-        mode=str(at_cfg.get("mode") or "tool_output").strip().lower(),
-        tool_name=str(at_cfg.get("tool_name") or "reply").strip() or "reply",
-        max_rounds=_int(at_cfg.get("max_rounds"), 0),
-        continue_prompt=str(at_cfg.get("continue_prompt") or DEFAULT_CONTINUE_PROMPT),
+        tool_name=str(at_cfg.get("tool_name") or OUTPUT_TOOL_NAME).strip()
+        or OUTPUT_TOOL_NAME,
         drop_max_tokens=bool(at_cfg.get("ignore_client_max_tokens", True)),
-        thinking_level=str(at_cfg.get("thinking_level") or "").strip().lower(),
         fake_stream=bool(fs_cfg.get("enabled", False)),
         chunk_chars=max(1, _int(fs_cfg.get("chunk_chars"), 24)),
         chunk_delay_ms=max(0, _int(fs_cfg.get("chunk_delay_ms"), 0)),
@@ -743,129 +548,39 @@ def resolve_flags(
         flags.sources.append("suffix:" + ",".join(suffix_hits))
         if "anti_truncation" in suffix_overrides:
             flags.anti_truncation = bool(suffix_overrides["anti_truncation"])
+            flags.explicit_anti_truncation = flags.anti_truncation
         if "fake_stream" in suffix_overrides:
             flags.fake_stream = bool(suffix_overrides["fake_stream"])
         if "force_stream" in suffix_overrides:
             flags.force_stream = bool(suffix_overrides["force_stream"])
+        # 单纯的 -流式 / -假流式 变体不开启抗截断（除非同时显式带了 -抗截断 / -nt）
+        if "anti_truncation" not in suffix_overrides and (
+            flags.force_stream or suffix_overrides.get("fake_stream") is True
+        ):
+            flags.anti_truncation = False
+            flags.explicit_anti_truncation = False
 
     if isinstance(payload, dict):
-        for key, attr in (
-            ("anti_truncation", "anti_truncation"),
-            ("fake_stream", "fake_stream"),
-        ):
+        for key in ("anti_truncation", "fake_stream"):
             if key in payload:
                 parsed = _bool(payload.get(key))
                 if parsed is not None:
-                    setattr(flags, attr, parsed)
+                    setattr(flags, key, parsed)
+                    if key == "anti_truncation":
+                        flags.explicit_anti_truncation = parsed
                     flags.sources.append(f"request:{key}")
-        if "anti_truncation_rounds" in payload:
-            flags.max_rounds = max(
-                0, _int(payload.get("anti_truncation_rounds"), flags.max_rounds)
-            )
-            flags.sources.append("request:anti_truncation_rounds")
         if "fake_stream_chunk_chars" in payload:
             flags.chunk_chars = max(
                 1, _int(payload.get("fake_stream_chunk_chars"), flags.chunk_chars)
             )
             flags.sources.append("request:fake_stream_chunk_chars")
-        if "anti_truncation_thinking_level" in payload:
-            lvl = str(payload.get("anti_truncation_thinking_level") or "").strip().lower()
-            if lvl in _VALID_THINKING_LEVELS or lvl == "":
-                flags.thinking_level = lvl
-                flags.sources.append("request:anti_truncation_thinking_level")
+
+    if flags.force_stream:
+        flags.fake_stream = False
+        if not flags.explicit_anti_truncation:
+            flags.anti_truncation = False
 
     return flags
-
-
-def _sum_usage(
-    usages: list[GeminiUsageMetadata | None],
-) -> GeminiUsageMetadata:
-    prompt = candidates = thoughts = total = 0
-    cached: int | None = None
-    for usage in usages:
-        if usage is None:
-            continue
-        prompt += int(usage.promptTokenCount or 0)
-        candidates += int(usage.candidatesTokenCount or 0)
-        thoughts += int(usage.thoughtsTokenCount or 0)
-        total += int(usage.totalTokenCount or 0)
-        if usage.cachedContentTokenCount is not None:
-            cached = int(usage.cachedContentTokenCount) + (cached or 0)
-    if total == 0:
-        total = prompt + candidates
-    return GeminiUsageMetadata(
-        promptTokenCount=prompt,
-        candidatesTokenCount=candidates,
-        thoughtsTokenCount=thoughts,
-        totalTokenCount=total,
-        cachedContentTokenCount=cached,
-    )
-
-
-def merge_responses(
-    responses: list[GeminiGenerateContentResponse],
-) -> GeminiGenerateContentResponse:
-    """把多轮（被截断后续写）的响应合并成一份完整响应。"""
-    if not responses:
-        raise ValueError("merge_responses 需要至少一条响应")
-    if len(responses) == 1:
-        return responses[0]
-
-    text_parts: list[str] = []
-    thought_parts: list[str] = []
-    images: list[GeminiPartResponse] = []
-    function_calls: list[GeminiPartResponse] = []
-    thought_sig = ""
-    text_sig = ""
-
-    for response in responses:
-        for candidate in response.candidates:
-            for part in candidate.content.parts:
-                if part.text:
-                    if part.thought:
-                        thought_parts.append(part.text)
-                        thought_sig = part.thoughtSignature or thought_sig
-                    else:
-                        text_parts.append(part.text)
-                        text_sig = part.thoughtSignature or text_sig
-                if part.inlineData is not None:
-                    images.append(part)
-                if part.functionCall is not None:
-                    function_calls.append(part)
-
-    merged_parts: list[GeminiPartResponse] = []
-    if thought_parts:
-        merged_parts.append(
-            GeminiPartResponse(
-                text="".join(thought_parts),
-                thought=True,
-                thoughtSignature=thought_sig or None,
-            )
-        )
-    merged_parts.extend(images)
-    text_all = "".join(text_parts)
-    if text_all:
-        merged_parts.append(
-            GeminiPartResponse(text=text_all, thoughtSignature=text_sig or None)
-        )
-    merged_parts.extend(function_calls)
-    if not merged_parts:
-        merged_parts.append(GeminiPartResponse(text=""))
-
-    last = responses[-1]
-    last_candidate = last.candidates[0] if last.candidates else None
-    return GeminiGenerateContentResponse(
-        candidates=[
-            GeminiCandidateResponse(
-                content=GeminiContentResponse(parts=merged_parts),
-                finishReason=last_candidate.finishReason if last_candidate else "STOP",
-                index=0,
-            )
-        ],
-        usageMetadata=_sum_usage([r.usageMetadata for r in responses]),
-        modelVersion=last.modelVersion,
-        responseId=last.responseId,
-    )
 
 
 def split_text_for_stream(text: str, chunk_chars: int) -> list[str]:
@@ -895,29 +610,25 @@ def now_seconds() -> float:
 
 
 __all__ = [
-    "CONTINUE_TOOL_DESCRIPTION",
-    "DEFAULT_CONTINUE_PROMPT",
-    "OUTPUT_TOOL_DESCRIPTION",
+    "MODEL_SUFFIX_FLAGS",
+    "MODEL_VARIANTS",
+    "OUTPUT_TOOL_NAME",
     "EnhancementFlags",
     "apply_flags_to_request",
-    "apply_output_tool_result",
     "args_to_text",
-    "build_continue_turns",
     "build_model_variants",
-    "inject_continue_instruction",
-    "inject_continue_tool",
     "inject_output_instruction",
     "inject_output_tool",
-    "merge_responses",
+    "is_chat_model",
     "now_seconds",
-    "part_is_continue_call",
+    "output_tool_text",
     "resolve_flags",
-    "response_continue_called",
-    "response_continue_signature",
-    "response_output_text",
+    "response_parts",
+    "response_text",
     "response_visible_text",
     "sleep_seconds_for_chunk",
     "split_model_flags",
     "split_text_for_stream",
-    "strip_continue_calls",
+    "sum_usage",
+    "unwrap_output_tool",
 ]

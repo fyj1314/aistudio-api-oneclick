@@ -76,11 +76,7 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
 
 
 def _model_list_options(*, full: bool = False) -> dict[str, object]:
-    """模型列表展开参数：默认只列对话模型 × 三个变体，并限制总条数。
-
-    SillyTavern 之类的客户端下拉框只能显示约 60 条，列表太长会导致后面的模型
-    根本选不到，所以默认做了收敛；``?full=1`` 可拿完整列表（含非对话模型与基础名）。
-    """
+    """模型列表展开参数（默认按 config.yaml enhancements.model_list 读取）。"""
     if full:
         return {
             "include_base": True,
@@ -94,12 +90,12 @@ def _model_list_options(*, full: bool = False) -> dict[str, object]:
     raw = get_configured_enhancements().get("model_list")
     opts = raw if isinstance(raw, dict) else {}
     try:
-        max_entries = int(str(opts.get("max_entries", 60)))
+        max_entries = int(str(opts.get("max_entries", 0)))
     except (TypeError, ValueError):
-        max_entries = 60
+        max_entries = 0
     return {
-        "include_base": bool(opts.get("include_base", False)),
-        "chat_only": bool(opts.get("chat_only", True)),
+        "include_base": bool(opts.get("include_base", True)),
+        "chat_only": bool(opts.get("chat_only", False)),
         "max_entries": max(0, max_entries),
     }
 

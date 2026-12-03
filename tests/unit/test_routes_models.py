@@ -200,3 +200,185 @@ async def test_model_discovery_extended_fields_and_aliases():
     assert resp_model.temperature == 0.7
     assert resp_model.topP == 0.9
     assert resp_model.topK == 40
+
+
+@pytest.mark.asyncio
+async def test_model_discovery_merges_tiers_and_paginates(tmp_path, monkeypatch):
+    """Multi-tier accounts + nextPageToken pagination merge into a fuller model catalog."""
+    import json
+
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+    from aistudio_api.infrastructure.gateway.model_discovery import (
+        ModelDiscoveryService,
+    )
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    store = AccountStore()
+    store.save_account(
+        name="FreeAcc",
+        email="free@example.com",
+        storage_state={"cookies": [{"name": "SAPISID", "value": "free_sap"}]},
+        tier="Free",
+    )
+    store.save_account(
+        name="UltraAcc",
+        email="ultra@example.com",
+        storage_state={"cookies": [{"name": "SAPISID", "value": "ultra_sap"}]},
+        tier="Ultra",
+    )
+
+    svc = ModelDiscoveryService()
+    seen_tiers: list[str] = []
+
+    seen_pages: list[object] = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, content="[]"):
+            del url, headers
+            body = json.loads(content)
+            seen_pages.append(body)
+            if len(body) >= 2 and body[1] == "tok_page_2":
+                return FakeResp(
+                    [
+                        [
+                            [
+                                "models/gemini-embedding-001",
+                                None,
+                                "001",
+                                "Embed",
+                                "",
+                                2048,
+                                0,
+                                ["embedContent"],
+                            ]
+                        ]
+                    ]
+                )
+            return FakeResp(
+                [
+                    [
+                        [
+                            "models/veo-3.1-generate-preview",
+                            None,
+                            "001",
+                            "Veo 3.1",
+                            "",
+                            1024,
+                            0,
+                            ["generateVideos"],
+                        ]
+                    ],
+                    "tok_page_2",
+                ]
+            )
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    paginated = await svc._fetch_via_http({"SAPISID": "x"}, "0", tier="Ultra")
+    assert [m["id"] for m in paginated] == [
+        "veo-3.1-generate-preview",
+        "gemini-embedding-001",
+    ]
+    assert seen_pages == [[], [None, "tok_page_2"]]
+
+    async def fake_fetch(cookies, auth_user="0", *, tier="Free"):
+        del cookies, auth_user
+        seen_tiers.append(tier)
+        if tier == "Ultra":
+            return [
+                {"id": "veo-3.1-generate-preview", "displayName": "Veo 3.1"},
+                {"id": "gemini-4-carbon", "displayName": "Carbon"},
+            ]
+        return [
+            {"id": "gemini-3.8-flash", "displayName": "Flash 3.8"},
+            {"id": "gemini-4-hydrogen", "displayName": "Hydrogen"},
+        ]
+
+    svc._fetch_via_http = fake_fetch  # type: ignore[method-assign]
+
+    async def fake_quota(*_a, **_kw):
+        return {}
+
+    svc._fetch_quota_models_via_http = fake_quota  # type: ignore[method-assign]
+
+    models = await svc.get_models(force_refresh=True)
+    ids = [m["id"] for m in models]
+    assert "veo-3.1-generate-preview" in ids
+    assert "gemini-4-carbon" in ids
+    assert "gemini-4-hydrogen" in ids
+    assert "gemini-3.8-flash" in ids
+    assert set(seen_tiers) == {"Ultra", "Free"}
+
+    # _parse_raw_models keeps embedContent & generateVideos models
+    svc_parse = ModelDiscoveryService()
+    parsed = svc_parse._parse_raw_models(
+        [
+            [
+                ["models/veo-3.1-generate-preview", None, "001", "Veo 3.1", "", 1024, 0, ["generateVideos"]],
+                ["models/gemini-embedding-001", None, "001", "Embedding", "", 2048, 0, ["embedContent"]],
+            ]
+        ]
+    )
+    assert [m["id"] for m in parsed] == [
+        "veo-3.1-generate-preview",
+        "gemini-embedding-001",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_client_lists_all_models_while_dashboard_shows_base_names(monkeypatch):
+    """/v1/models 放开条数并包含原名与非对话模型；/pool/model-quotas 仅展示原名模型。"""
+    from types import SimpleNamespace
+
+    from aistudio_api.api.routes_system import pool_model_quotas
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    monkeypatch.setattr(settings, "api_keys", frozenset())
+    fake_models = [
+        {"id": f"gemini-chat-{i}", "displayName": f"Chat {i}"} for i in range(25)
+    ] + [
+        {"id": "gemini-3.1-flash-image", "displayName": "Nano Banana 2"},
+        {"id": "deep-research-preview-04-2026", "displayName": "Deep Research"},
+    ]
+    monkeypatch.setattr(model_discovery, "_cached_models", fake_models)
+    monkeypatch.setattr(model_discovery, "_last_fetched_at", 1e12)
+    monkeypatch.setattr(model_discovery, "_is_fallback", False)
+
+    async with _build_client() as client:
+        resp = await client.get("/v1/models")
+        assert resp.status_code == 200
+        ids = [item["id"] for item in resp.json()["data"]]
+        # 27 个基础模型 × 4（原名 + 3 变体）= 108 条，不被 60 条截断
+        assert len(ids) == 27 * 4
+        assert "gemini-chat-24" in ids
+        assert "gemini-3.1-flash-image" in ids
+        assert "deep-research-preview-04-2026" in ids
+
+    # 控制面板模型额度详情只聚合显示原名模型，不展开后缀副本
+    rt = SimpleNamespace(account_service=None, rotator=None, client=None)
+    quotas = await pool_model_quotas(runtime_state=rt, chat_only=False)
+    quota_ids = [m["id"] for m in quotas["models"]]
+    assert len(quota_ids) == 27
+    assert all(
+        not any(mid.endswith(s) for s in ("-流式", "-假流式", "-抗截断"))
+        for mid in quota_ids
+    )

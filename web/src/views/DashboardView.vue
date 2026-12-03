@@ -35,7 +35,7 @@ const overview = ref<PoolOverview | null>(null)
 const extStatus = ref<ExtensionSyncStatus | null>(null)
 const modelCards = ref<ModelQuotaCard[]>([])
 const loading = ref(false)
-const chatOnly = ref(true)
+const chatOnly = ref(false)
 const onlyAvailable = ref(false)
 const searchQuery = ref('')
 
@@ -342,18 +342,18 @@ usePolling(loadData, 15000)
           <button
             type="button"
             class="px-3 py-1 rounded-lg transition-colors cursor-pointer"
-            :class="chatOnly ? 'bg-brand-600 text-white font-semibold' : 'text-slate-600 hover:text-slate-900'"
-            @click="toggleChatOnly(true)"
-          >
-            对话模型
-          </button>
-          <button
-            type="button"
-            class="px-3 py-1 rounded-lg transition-colors cursor-pointer"
             :class="!chatOnly ? 'bg-brand-600 text-white font-semibold' : 'text-slate-600 hover:text-slate-900'"
             @click="toggleChatOnly(false)"
           >
             全部模型
+          </button>
+          <button
+            type="button"
+            class="px-3 py-1 rounded-lg transition-colors cursor-pointer"
+            :class="chatOnly ? 'bg-brand-600 text-white font-semibold' : 'text-slate-600 hover:text-slate-900'"
+            @click="toggleChatOnly(true)"
+          >
+            对话模型
           </button>
         </div>
 
@@ -521,6 +521,20 @@ usePolling(loadData, 15000)
       @update:model-value="!$event && (detailModel = null)"
     >
       <div v-if="detailModel" class="space-y-2 max-h-[60vh] overflow-y-auto">
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+          <div class="min-w-0">
+            <div class="font-mono font-bold text-slate-900">{{ detailModel.id }}</div>
+            <div v-if="detailModel.displayName && detailModel.displayName !== detailModel.id" class="text-[11px] text-slate-400">
+              {{ detailModel.displayName }}
+            </div>
+          </div>
+          <span
+            v-if="detailModel.required_tiers?.length"
+            class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-600"
+          >
+            需 {{ detailModel.required_tiers.join('/') }}
+          </span>
+        </div>
         <div
           v-for="acc in detailModel.accounts"
           :key="acc.id"

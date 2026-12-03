@@ -217,35 +217,31 @@ curl -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
 | `gemini-3.8-flash`（不在列表里，仍可请求） | 基础 | 按客户端 `stream` 参数决定（原行为） |
 | `gemini-3.8-flash-流式` | 流式 | 强制走**上游真流式**（SSE 直通、首包最快），并关掉假流式 |
 | `gemini-3.8-flash-假流式` | 假流式 | 上游用**非流式**取全量，网关切片成 SSE 推送，稳定性最好 |
-| `gemini-3.8-flash-抗截断` | 抗截断 | 丢掉客户端 `max_tokens`；正文走 `output_text` 函数参数，单次输出、不续写 |
+| `gemini-3.8-flash-抗截断` | 抗截断 | 丢掉客户端 `max_tokens`；把正文塞进 `output_text` 的函数参数一次性完整输出，单次请求、不续写 |
 
 `displayName` 里带「（流式）/（假流式）/（抗截断）」标注，Gemini 与 OpenAI 两套列表都返回。
+三条变体互不干扰：只有请求名里带 `-抗截断` 时才会动请求体，`-流式` / `-假流式` / 基础名原样透传。
 
-### 抗截断＝正文走函数调用参数（单次请求，不续写）
+### 抗截断＝正文塞进函数参数（单次请求，不续写）
 
-思路和那类中转站一致：**不靠"接着写"，而是让模型把整篇正文塞进函数调用的参数里**，
-网关再把参数解包成普通正文返回。函数调用的参数是独立字段，不受正文输出长度截断的影响。
+做法照搬「创世回廊 · 抗截断」这类酒馆脚本的思路：**不靠接着写，而是给模型一个唯一的正文出口，
+让它把整轮内容塞进函数调用的参数里**。函数参数是独立字段，不受正文输出长度截断的影响。
 
-1. 网关注入内部工具（默认 `output_text`，参数 `content: STRING`），并在 systemInstruction 补规则：
-   「本轮必须通过 `output_text` 输出正文：把完整回答写进 content，不要直接输出正文文本，一次写完不要分片」。
-2. 模型调用它 → 网关取出 `args.content`，用它替换成普通文本 part，
-   `finishReason` 归位 `STOP`，**函数调用本身不会出现在客户端响应里**。
-3. 全程**只发一次上游请求**：不续写、不重跑、不追加任何「继续」消息。
+1. 网关加一个工具（默认 `output_text`，参数 `content: STRING`），并把它写进
+   `toolConfig.functionCallingConfig.allowedFunctionNames`，同时在 systemInstruction 追加一条
+   「本轮回答必须通过 `output_text` 提交，工具之外不要输出任何文本」。
+2. 模型把整轮内容写进 `args.content` → 网关解包成普通文本 part、`finishReason` 归位 `STOP`，
+   **函数调用本身不出现在客户端响应里**（签名会跟着搬到文本 part 上）。
+3. 全程**只发一次上游请求**：不续写、不重跑、不追加「继续」消息。模型没调用工具时直接用它
+   输出的普通正文，同样不做二次请求。
+4. 客户端要 `stream` 时，上游仍用非流式取完整结果，再由网关切片成 SSE 推送。
+5. 客户端自己已经声明了 `tools`、或把 `toolConfig` 设成 `NONE` 时，网关**不抢工具位**，原样透传。
 
-模型不配合（没调用工具）时直接用它输出的普通文本，不做二次请求；因为抗截断模式默认
-还会丢掉客户端的 `max_tokens`（`ignore_client_max_tokens: true`），单次输出本身就不容易被截断。
+> 已下线：旧的 `mode: text` 多轮续写（`max_rounds` / `continue_prompt`）。这些键写在 config.yaml
+> 里也不会报错，但不再生效。
 
-实测（`-抗截断` 变体，"写 800 字西湖长文"）：
-
-| 场景 | 结果 |
-|---|---|
-| 非流式 | 1 次上游调用（`in=282, out=1766`），`finish=STOP`，正文 **1570 字**，`parts` 只有 1 条、无 `functionCall` 泄漏 |
-| 流式 | 2 帧（正文帧 1435 字 + usage 帧），`finish=STOP`，日志：`抗截断(工具输出/流式): 收到 output_text 参数，累计 1435 字` |
-
-> 日志关键字：`抗截断(工具输出): 正文取自 output_text 参数，长度=…`
-
-旧模式（`mode: text`）保留但默认关闭：它在截断后追加消息继续写，会产生额外上游调用，
-且容易在接缝处重复开头——现在 `max_rounds` 默认 `0`，即完全不做续写。
+日志关键字：`抗截断：正文取自 output_text 参数，长度=…`；模型不配合时记
+`抗截断：模型未调用 output_text，沿用其直接输出的正文`。
 
 ### 假流式（`-假流式` / `enhancements.fake_stream`）
 
@@ -266,9 +262,11 @@ OpenAI 与 Gemini 原生流式都支持：上游非流式拿全量 → 切片成
 |---|---|
 | 页面 | 号池管理 → 「网关增强」卡片，保存即热重载 |
 | 模型名后缀 | `-流式`（真流式）、`-假流式`（假流式）、`-抗截断`（抗截断）、`-不抗截断`；英文 `-stream/-fake/-nt/-no-nt` 仍兼容 |
-| 请求体字段 | `"anti_truncation": true`、`"fake_stream": true`、`"anti_truncation_rounds": 5`、`"fake_stream_chunk_chars": 12` |
+| 请求体字段 | `"anti_truncation": true`、`"fake_stream": true`、`"fake_stream_chunk_chars": 12` |
 
-> 注意：`text` 续写模式每轮都是真实上游调用；默认的 `tool_output` 模式只有一次调用，`usage` 就是一次的量。
+> 注意：抗截断与假流式都是**一次上游调用**，`usage` 就是那一次的量。
+> `-抗截断` 会额外注入正文工具并清掉客户端 `max_tokens`；`-假流式` 只做切片，不改请求体。
+
 ---
 
 ## 5.7 模型列表只有一部分 / 拉不到？看这里

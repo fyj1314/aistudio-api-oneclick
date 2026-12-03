@@ -912,3 +912,76 @@ def test_normalize_gemini_request_rejects_unsupported_thinking_level():
     )
     with pytest.raises(ValueError, match="Unsupported thinkingLevel"):
         normalize_gemini_request(req_max, "gemini-4-hydrogen")
+
+
+def test_normalize_gemini_request_enforces_gemini4_thinking_rules():
+    for bad_tc in (
+        {"thinkingLevel": "MINIMAL"},
+        {"thinkingLevel": 4},
+        {"thinkingLevel": "NONE"},
+        {"includeThoughts": False},
+        {"thinkingBudget": 0},
+        {"thinkingBudget": -1},
+        {"mode": 0},
+    ):
+        req = GeminiGenerateContentRequest.model_validate(
+            {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "generationConfig": {"thinkingConfig": bad_tc},
+            }
+        )
+        with pytest.raises(ValueError, match="gemini-4"):
+            normalize_gemini_request(req, "gemini-4-hydrogen")
+
+
+def test_normalize_gemini_request_include_thoughts_with_reasoning_effort():
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": {"includeThoughts": True}},
+            "reasoning_effort": "high",
+        }
+    )
+    normalized = normalize_gemini_request(req, "gemini-4-hydrogen")
+    assert normalized.generation_config_overrides == {
+        "thinking_config": [1, None, None, 3]
+    }
+
+
+def test_openai_compat_extracts_all_thinking_strength_formats():
+    from aistudio_api.application.openai_compat import openai_request_to_gemini
+
+    cases = [
+        ({"reasoning_effort": "low"}, "gemini-4-hydrogen", [1, None, None, 1]),
+        ({"reasoning_effort": "xhigh"}, "gemini-4-hydrogen", [1, None, None, 3]),
+        ({"reasoning": {"effort": "medium"}}, "gemini-4-hydrogen", [1, None, None, 2]),
+        ({"reasoning": {"max_tokens": 4096}}, "gemini-3.8-flash", [1, 4096]),
+        (
+            {"thinking": {"type": "enabled", "budget_tokens": 8192}},
+            "gemini-3.8-flash",
+            [1, 8192],
+        ),
+        ({"thinking_level": "high"}, "gemini-4-hydrogen", [1, None, None, 3]),
+        ({"thinking_budget": 2048}, "gemini-3.8-flash", [1, 2048]),
+        (
+            {"extra_body": {"google": {"thinking_config": {"thinking_budget": 1024}}}},
+            "gemini-3.8-flash",
+            [1, 1024],
+        ),
+        (
+            {"thinkingConfig": {"thinkingLevel": "LOW"}},
+            "gemini-4-hydrogen",
+            [1, None, None, 1],
+        ),
+        ({"reasoning_effort": "auto"}, "gemini-4-hydrogen", None),
+    ]
+    for extra, model_id, expected_wire in cases:
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "hi"}],
+            **extra,
+        }
+        gemini_req = openai_request_to_gemini(payload, model_id)
+        normalized = normalize_gemini_request(gemini_req, model_id)
+        actual = (normalized.generation_config_overrides or {}).get("thinking_config")
+        assert actual == expected_wire, f"failed for {extra}"

@@ -9,7 +9,10 @@ if TYPE_CHECKING:
 
 from dataclasses import dataclass
 
-from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
+from aistudio_api.infrastructure.gateway.model_defaults import (
+    is_gemini4_model,
+    resolve_model_defaults,
+)
 from aistudio_api.infrastructure.gateway.wire_codec import build_tools_from_names
 from aistudio_api.infrastructure.gateway.wire_spec import JspbArray, SchemaIndex
 from aistudio_api.infrastructure.gateway.wire_types import (
@@ -446,16 +449,43 @@ _REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
 }
 
 
-def _parse_thinking_level(raw_level: object) -> ThinkingLevel | None:
+def _parse_thinking_level(
+    raw_level: object, *, model: str | None = None
+) -> ThinkingLevel | None:
     if raw_level is None:
         return None
     if isinstance(raw_level, ThinkingLevel):
+        if raw_level is ThinkingLevel.MINIMAL and is_gemini4_model(model):
+            raise ValueError(
+                "minimal thinkingLevel is not supported by gemini-4 models"
+            )
         return raw_level
     if isinstance(raw_level, int) and not isinstance(raw_level, bool):
-        return ThinkingLevel(raw_level)
+        if raw_level == 0:
+            if is_gemini4_model(model):
+                raise ValueError(
+                    f"Thinking cannot be disabled ({raw_level!r}) on gemini-4 models"
+                )
+            return None
+        level = ThinkingLevel(raw_level)
+        if level is ThinkingLevel.MINIMAL and is_gemini4_model(model):
+            raise ValueError(
+                "minimal thinkingLevel is not supported by gemini-4 models"
+            )
+        return level
+    if isinstance(raw_level, bool):
+        raise ValueError(f"Unsupported thinkingLevel: {raw_level!r}")
     label = str(raw_level).strip().upper()
-    if not label or label in ("NONE", "OFF", "DISABLE", "DISABLED", "0"):
+    if not label:
         return None
+    if label in ("NONE", "OFF", "DISABLE", "DISABLED", "0"):
+        if is_gemini4_model(model):
+            raise ValueError(
+                f"Thinking cannot be disabled ({raw_level!r}) on gemini-4 models"
+            )
+        return None
+    if label == "MINIMAL" and is_gemini4_model(model):
+        raise ValueError("minimal thinkingLevel is not supported by gemini-4 models")
     if label in _REASONING_EFFORT_TO_LEVEL:
         return _REASONING_EFFORT_TO_LEVEL[label]
     if label in ThinkingLevel.__members__:
@@ -463,8 +493,36 @@ def _parse_thinking_level(raw_level: object) -> ThinkingLevel | None:
     raise ValueError(f"Unsupported thinkingLevel: {raw_level!r}")
 
 
+def _thinking_config_explicitly_disables(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    raw_level = value.get(
+        "thinkingLevel", value.get("thinking_level", value.get("level"))
+    )
+    if isinstance(raw_level, str) and raw_level.strip().upper() in (
+        "NONE",
+        "OFF",
+        "DISABLE",
+        "DISABLED",
+        "0",
+    ):
+        return True
+    if raw_level == 0 and not isinstance(raw_level, bool):
+        return True
+    if value.get("includeThoughts", value.get("include_thoughts")) is False:
+        return True
+    raw_budget = value.get(
+        "thinkingBudget", value.get("thinking_budget", value.get("budget"))
+    )
+    return bool(
+        raw_budget is not None
+        and not isinstance(raw_budget, bool)
+        and int(str(raw_budget)) <= 0
+    )
+
+
 def _normalize_gemini_thinking_config(
-    value: object,
+    value: object, *, model: str | None = None
 ) -> list[object] | None:
     if value is None or isinstance(value, list):
         return value
@@ -481,38 +539,53 @@ def _normalize_gemini_thinking_config(
     )
     raw_mode = value.get("mode")
     raw_include = value.get("includeThoughts", value.get("include_thoughts"))
+    gemini4 = is_gemini4_model(model)
 
     if isinstance(raw_level, str) and raw_level.strip().upper() in (
         "NONE",
         "OFF",
         "DISABLE",
         "DISABLED",
+        "0",
     ):
+        if gemini4:
+            raise ValueError(
+                f"Thinking cannot be disabled ({raw_level!r}) on gemini-4 models"
+            )
         return None
-    if (
-        raw_include is False
-        and raw_level is None
-        and raw_budget is None
-        and raw_mode is None
-    ):
-        return None
+    if raw_include is False:
+        if gemini4:
+            raise ValueError(
+                "Thinking cannot be disabled (includeThoughts=false) on gemini-4 models"
+            )
+        if raw_level is None and raw_budget is None and raw_mode is None:
+            return None
 
-    level = _parse_thinking_level(raw_level)
+    level = _parse_thinking_level(raw_level, model=model)
     budget: int | None = None
     if raw_budget is not None and not isinstance(raw_budget, bool):
         budget = int(str(raw_budget))
+        if gemini4 and budget <= 0:
+            raise ValueError(
+                f"Thinking cannot be disabled (thinkingBudget={budget}) on gemini-4 models"
+            )
         if budget == 0 and level is None and raw_mode is None:
             return None
+
+    mode: int | None = None
+    if raw_mode is not None and not isinstance(raw_mode, bool):
+        mode = int(str(raw_mode))
+        if gemini4 and mode <= 0:
+            raise ValueError(
+                f"Thinking cannot be disabled (mode={mode}) on gemini-4 models"
+            )
 
     if level is None and budget is None and raw_mode is None:
         return None
 
-    mode = (
-        int(str(raw_mode))
-        if raw_mode is not None and not isinstance(raw_mode, bool)
-        else 1
-    )
-    return AistudioThinkingConfig(level=level, mode=mode, budget=budget).to_wire()
+    return AistudioThinkingConfig(
+        level=level, mode=mode if mode is not None else 1, budget=budget
+    ).to_wire()
 
 
 def _normalize_gemini_image_config(
@@ -953,6 +1026,8 @@ def normalize_gemini_request(
         for key, value in model_defaults.generation_config_overrides().items()
         if value is not None
     } or None
+    normalized_thinking: list[object] | None = None
+    thinking_explicitly_disabled = False
     if generation_config is not None:
         if generation_config_overrides is None:
             generation_config_overrides = {}
@@ -1001,8 +1076,11 @@ def normalize_gemini_request(
                 generation_config.mediaResolution
             )
         if generation_config.thinkingConfig is not None:
-            normalized_thinking = _normalize_gemini_thinking_config(
+            thinking_explicitly_disabled = _thinking_config_explicitly_disables(
                 generation_config.thinkingConfig
+            )
+            normalized_thinking = _normalize_gemini_thinking_config(
+                generation_config.thinkingConfig, model=model
             )
             if normalized_thinking is not None:
                 generation_config_overrides["thinking_config"] = normalized_thinking
@@ -1054,10 +1132,13 @@ def normalize_gemini_request(
     effective_effort = (
         generation_config.reasoningEffort if generation_config else None
     ) or req.reasoningEffort
-    if effective_effort is not None and (
-        generation_config is None or generation_config.thinkingConfig is None
-    ):
-        level = _parse_thinking_level(effective_effort)
+    has_effective_thinking_config = (
+        generation_config is not None
+        and generation_config.thinkingConfig is not None
+        and (normalized_thinking is not None or thinking_explicitly_disabled)
+    )
+    if effective_effort is not None and not has_effective_thinking_config:
+        level = _parse_thinking_level(effective_effort, model=model)
         if level is not None:
             if generation_config_overrides is None:
                 generation_config_overrides = {}

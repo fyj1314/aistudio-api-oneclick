@@ -160,10 +160,6 @@ EMPTY_FALLBACK_TEXT = (
     "网关已自动重试；若仍为空请直接重发，或改用 -假流式 变体/其他模型。）"
 )
 
-_ANTI_TRUNC_CUT_TEXT = (
-    "[防截断] 模型已达到输出上限，未能完整交出工具参数正文。"
-    "请重新生成、调低思考深度（thinking_level），或改用「-流式」直出模式。"
-)
 _EMPTY_RECOVERY_ROUNDS = 2
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 1.0
 
@@ -176,7 +172,6 @@ def _build_stream_response(
     path: str = "/v1/chat/completions",
     request: Request | None = None,
     recover_empty: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
-    anti_truncation: bool = False,
 ) -> StreamingResponse:
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -313,17 +308,8 @@ def _build_stream_response(
             yield "data: [DONE]\n\n"
             return
 
-        # 抗截断工具模式因 MAX_TOKENS (length) 未闭合导致空回时直接提示，避免重复再等两轮翻倍耗时
-        if (
-            visible_chunks == 0
-            and anti_truncation
-            and finish_reason == "length"
-        ):
-            logger.warning("抗截断触及输出上限且正文为空: model=%s", requested_model)
-            async for chunk in emit({"content": _ANTI_TRUNC_CUT_TEXT}):
-                yield chunk
         # 上游 0 正文（安全拦截 / 空候选 / 首包即错误）时，先改用非流式重试拿真实内容。
-        elif visible_chunks == 0 and recover_empty is not None:
+        if visible_chunks == 0 and recover_empty is not None:
             logger.warning(
                 "上游流式返回空内容(finish=%s, error=%s)，切换非流式补偿重试",
                 finish_reason,
@@ -454,18 +440,18 @@ async def _fake_stream_response(
     include_usage: bool,
     request: Request | None = None,
 ) -> Any:
-    """假流式：非流式拿完整结果（含抗截断续写），等待期间保活心跳，拿到后再切片以 SSE 推给客户端。"""
+    """假流式 / 抗截断：非流式拿完整结果，等待期间保活心跳，拿到后再切片以 SSE 推给客户端。"""
     from aistudio_api.application.api_service_gemini import (
         _close_generation_task,
         _RequestStreamingResponse,
-        generate_with_continuation,
+        generate_complete,
     )
 
     started = time.perf_counter()
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     gen_task = asyncio.create_task(
-        generate_with_continuation(model_id, gemini_req, client, flags)
+        generate_complete(model_id, gemini_req, client, flags)
     )
 
     async def event_stream() -> AsyncGenerator[str, None]:
@@ -529,11 +515,7 @@ async def _fake_stream_response(
             if not text and not tool_calls:
                 # 假流式同样是「一次非流式取全量」，空内容会让客户端判定整轮失败。
                 logger.warning("假流式上游空响应，返回兜底提示: model=%s", requested_model)
-                text = (
-                    _ANTI_TRUNC_CUT_TEXT
-                    if (flags.anti_truncation and finish_reason == "length")
-                    else EMPTY_FALLBACK_TEXT
-                )
+                text = EMPTY_FALLBACK_TEXT
                 finish_reason = "stop"
             delay = sleep_seconds_for_chunk(flags)
             # 当间隔为 0（默认假流式）时一次性推出整段正文，避免人工切片与逐片等待
@@ -631,7 +613,7 @@ async def chat_completions(
 ):
     """OpenAI Chat Completions（支持 stream / tools / json_schema）。"""
     from aistudio_api.application.api_service_gemini import (
-        generate_with_continuation,
+        generate_complete,
         handle_gemini_generate_content,
     )
     from aistudio_api.infrastructure.utils import activity_log
@@ -664,7 +646,7 @@ async def chat_completions(
         model_id,
         stream,
         flags.fake_stream,
-        flags.anti_truncation,
+        bool(flags.anti_truncation and flags.explicit_anti_truncation),
         len(gemini_req.contents),
     )
 
@@ -675,7 +657,7 @@ async def chat_completions(
             if await request.is_disconnected():
                 return None
             try:
-                retry_resp = await generate_with_continuation(
+                retry_resp = await generate_complete(
                     model_id, gemini_req, client, flags
                 )
             except Exception as exc:  # 重试本身失败就继续下一轮
@@ -709,8 +691,12 @@ async def chat_completions(
                 }
         return None
 
-    # 假流式：客户端要 stream，但上游用非流式拿完整结果再由网关切片推送
-    if stream and flags.fake_stream:
+    # 抗截断 / 假流式：客户端要 stream，但上游用非流式一次拿完整结果，再由网关切片推送
+    # ``-流式`` 显式要求真流式直通（force_stream），优先级最高。
+    if stream and not flags.force_stream and (
+        flags.fake_stream
+        or (flags.anti_truncation and flags.explicit_anti_truncation)
+    ):
         return await _fake_stream_response(
             client=client,
             gemini_req=gemini_req,
@@ -735,11 +721,10 @@ async def chat_completions(
             path=request.url.path,
             request=request,
             recover_empty=_recover_empty,
-            anti_truncation=flags.anti_truncation,
         )
 
     try:
-        resp = await generate_with_continuation(model_id, gemini_req, client, flags)
+        resp = await generate_complete(model_id, gemini_req, client, flags)
         content = gemini_response_to_openai(resp, requested_model=requested_model)
     except Exception as exc:
         return _error_from_exc(exc, request)
@@ -749,22 +734,6 @@ async def chat_completions(
     text = message.get("content")
     tool_calls = message.get("tool_calls")
     if not (isinstance(text, str) and text) and not tool_calls:
-        if flags.anti_truncation and choice.get("finish_reason") == "length":
-            logger.warning("抗截断非流式触及输出上限且正文为空: model=%s", requested_model)
-            content = {
-                **content,
-                "choices": [
-                    {
-                        **choice,
-                        "message": {
-                            "role": "assistant",
-                            "content": _ANTI_TRUNC_CUT_TEXT,
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-            }
-            return JSONResponse(content=content)
         recovered = await _recover_empty()
         if recovered:
             content = {
@@ -837,13 +806,31 @@ async def legacy_completions(
         "stop": payload.get("stop"),
         "seed": payload.get("seed"),
     }
+    for extra_key in (
+        "reasoning_effort",
+        "reasoningEffort",
+        "reasoning",
+        "thinking",
+        "thinking_level",
+        "thinkingLevel",
+        "thinking_budget",
+        "thinkingBudget",
+        "thinking_config",
+        "thinkingConfig",
+        "generationConfig",
+        "generation_config",
+        "google",
+        "extra_body",
+    ):
+        if extra_key in payload:
+            chat_payload[extra_key] = payload[extra_key]
     try:
         from aistudio_api.application.api_service_gemini import (
-            generate_with_continuation,
+            generate_complete,
         )
 
         gemini_req = openai_request_to_gemini(chat_payload, model_id)
-        resp = await generate_with_continuation(model_id, gemini_req, client, flags)
+        resp = await generate_complete(model_id, gemini_req, client, flags)
     except Exception as exc:
         return _error_from_exc(exc, request)
 

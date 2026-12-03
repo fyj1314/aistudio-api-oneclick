@@ -84,6 +84,25 @@ def _extract_model_aliases(raw: object) -> list[str]:
 # 本地保底默认模型列表（当网络未就绪或未配置账号时使用）
 _FALLBACK_MODELS = [
     {
+        "id": "gemini-4-hydrogen",
+        "displayName": "Gemini 4 Hydrogen",
+        "description": "Gemini 4 Hydrogen flagship model",
+    },
+    {
+        "id": "gemini-4-argon",
+        "displayName": "Gemini 4 Argon",
+        "description": "Gemini 4 Argon Pro flagship model",
+        "paid": True,
+        "accessModes": [3],
+    },
+    {
+        "id": "gemini-4-neon",
+        "displayName": "Gemini 4 Neon",
+        "description": "Gemini 4 Neon Pro flagship model",
+        "paid": True,
+        "accessModes": [3],
+    },
+    {
         "id": "gemini-3.8-flash",
         "displayName": "Gemini 3.8 Flash",
         "description": "Latest Gemini 3.8 Flash model",
@@ -187,9 +206,132 @@ class ModelDiscoveryService:
         self._cache_ttl = cache_ttl_seconds
         self._cached_models: list[dict[str, object]] = []
         self._last_fetched_at: float = 0.0
+        self._is_fallback: bool = False
         self._quota_family_map: dict[str, str] = {}
         self._quota_family_members: dict[str, list[str]] = {}
         self._lock = asyncio.Lock()
+
+    def invalidate_cache(self) -> None:
+        """Clear cached upstream model list so next discovery uses updated account/tier."""
+        self._last_fetched_at = 0.0
+        self._is_fallback = False
+
+    @staticmethod
+    def _merge_discovered_models(
+        batches: list[list[dict[str, object]]],
+    ) -> list[dict[str, object]]:
+        merged: list[dict[str, object]] = []
+        by_id: dict[str, dict[str, object]] = {}
+        for batch in batches:
+            for item in batch:
+                clean_id = (
+                    str(item.get("id") or item.get("name") or "")
+                    .removeprefix("models/")
+                    .strip()
+                )
+                if not clean_id:
+                    continue
+                key = clean_id.lower()
+                existing = by_id.get(key)
+                if existing is None:
+                    copied = dict(item)
+                    by_id[key] = copied
+                    merged.append(copied)
+                    continue
+                old_aliases = existing.get("aliases")
+                new_aliases = item.get("aliases")
+                if isinstance(new_aliases, list) and new_aliases:
+                    combined = list(old_aliases) if isinstance(old_aliases, list) else []
+                    for alias in new_aliases:
+                        if alias not in combined:
+                            combined.append(alias)
+                    existing["aliases"] = combined
+                for field_key in (
+                    "capabilities",
+                    "capabilityCodes",
+                    "thinkingLevels",
+                    "voices",
+                    "accessModes",
+                ):
+                    if not existing.get(field_key) and item.get(field_key):
+                        existing[field_key] = item[field_key]
+                if (
+                    existing.get("defaultThinkingLevel") is None
+                    and item.get("defaultThinkingLevel") is not None
+                ):
+                    existing["defaultThinkingLevel"] = item["defaultThinkingLevel"]
+        return merged
+
+    def _collect_discovery_credentials(
+        self, session: GatewaySession | None
+    ) -> list[tuple[dict[str, str], str, str]]:
+        """收集用于拉取模型列表的凭据（按订阅等级去重，兼顾多等级号池与单测会话）。"""
+        creds: list[tuple[dict[str, str], str, str]] = []
+        seen_files: set[str] = set()
+
+        session_auth_file = (
+            getattr(session, "_auth_file", None) if session is not None else None
+        )
+        if session_auth_file:
+            session_cookies = load_cookies_from_auth_file(session_auth_file) or None
+            if session_cookies:
+                s_user = (
+                    session.get_current_auth_user()
+                    if session is not None and hasattr(session, "get_current_auth_user")
+                    else "0"
+                )
+                s_tier = (
+                    session.get_current_tier()
+                    if session is not None and hasattr(session, "get_current_tier")
+                    else "Free"
+                )
+                creds.append((session_cookies, str(s_user or "0"), str(s_tier or "Free")))
+                seen_files.add(str(session_auth_file))
+
+        try:
+            from aistudio_api.infrastructure.account.account_store import AccountStore
+
+            store = AccountStore()
+            active = store.get_active_account()
+            accounts = store.list_accounts()
+        except Exception:
+            return creds
+
+        tier_rank = {
+            "ultra_20x": 5,
+            "ultra": 4,
+            "pro": 3,
+            "plus": 2,
+            "free": 1,
+        }
+        ordered_accounts = sorted(
+            [
+                acc
+                for acc in accounts
+                if getattr(acc, "enabled", True)
+                and not getattr(acc, "needs_verification", False)
+            ],
+            key=lambda a: (
+                -tier_rank.get(str(getattr(a, "tier", "Free") or "Free").lower(), 0),
+                0 if active and a.id == active.id else 1,
+            ),
+        )
+        seen_tiers: set[str] = {c[2].strip().lower() for c in creds}
+        for acc in ordered_accounts:
+            acc_tier = str(getattr(acc, "tier", "Free") or "Free")
+            tier_key = acc_tier.strip().lower()
+            if creds and tier_key in seen_tiers:
+                continue
+            auth_path = store.get_auth_path_optional(acc.id, require_exists=True)
+            if not auth_path or str(auth_path) in seen_files:
+                continue
+            acc_cookies = load_cookies_from_auth_file(str(auth_path)) or None
+            if not acc_cookies:
+                continue
+            seen_files.add(str(auth_path))
+            seen_tiers.add(tier_key)
+            creds.append((acc_cookies, str(acc.auth_user or "0"), acc_tier))
+        return creds
 
     async def get_models(
         self,
@@ -199,10 +341,11 @@ class ModelDiscoveryService:
         auth_user: str = "0",
         session: GatewaySession | None = None,
     ) -> list[dict[str, object]]:
-        """获取可用模型列表。"""
+        """获取可用模型列表（优先聚合号池各等级账号所见模型）。"""
         now = time.time()
         if (
             not force_refresh
+            and not self._is_fallback
             and self._cached_models
             and (now - self._last_fetched_at < self._cache_ttl)
         ):
@@ -212,72 +355,75 @@ class ModelDiscoveryService:
             # 双重检查
             if (
                 not force_refresh
+                and not self._is_fallback
                 and self._cached_models
                 and (time.time() - self._last_fetched_at < self._cache_ttl)
             ):
                 return self._cached_models
 
             # 1. 通过直接 HTTP 协议拉取
-            effective_cookies = cookies
-            effective_auth_user = auth_user
-            effective_tier = "Free"
-            if not effective_cookies:
-                auth_file = (
-                    getattr(session, "_auth_file", None)
-                    if session is not None
-                    else None
-                )
-                if not auth_file:
+            credentials: list[tuple[dict[str, str], str, str]] = (
+                [(cookies, auth_user or "0", "Free")]
+                if cookies
+                else self._collect_discovery_credentials(session)
+            )
+
+            if credentials:
+                batches: list[list[dict[str, object]]] = []
+                first_ok_cred: tuple[dict[str, str], str, str] | None = None
+                if len(credentials) == 1:
+                    c_cookies, c_user, c_tier = credentials[0]
                     try:
-                        from aistudio_api.infrastructure.account.account_store import (
-                            AccountStore,
+                        res = await self._fetch_via_http(
+                            c_cookies, c_user, tier=c_tier
                         )
-
-                        store = AccountStore()
-                        active = store.get_active_account()
-                        if active:
-                            auth_path = store.get_auth_path_optional(
-                                active.id, require_exists=True
-                            )
-                            auth_file = str(auth_path) if auth_path else None
-                            effective_auth_user = active.auth_user or "0"
-                            effective_tier = getattr(active, "tier", "Free") or "Free"
-                    except Exception:
-                        pass
-                if auth_file:
-                    effective_cookies = load_cookies_from_auth_file(auth_file) or None
-                    if session is not None and hasattr(
-                        session, "get_current_auth_user"
-                    ):
-                        effective_auth_user = session.get_current_auth_user()
-                    if session is not None and hasattr(session, "get_current_tier"):
-                        effective_tier = session.get_current_tier()
-
-            if effective_cookies:
-                try:
-                    models = await self._fetch_via_http(
-                        effective_cookies,
-                        effective_auth_user,
-                        tier=effective_tier,
+                        if res:
+                            batches.append(res)
+                            first_ok_cred = credentials[0]
+                    except Exception as e:
+                        logger.debug("拉取模型列表失败: %s", e)
+                else:
+                    results = await asyncio.gather(
+                        *[
+                            self._fetch_via_http(c_cookies, c_user, tier=c_tier)
+                            for c_cookies, c_user, c_tier in credentials
+                        ],
+                        return_exceptions=True,
                     )
-                    if models:
-                        self._cached_models = models
-                        self._last_fetched_at = time.time()
-                        logger.info("已更新上游模型列表: count=%d", len(models))
+                    for cred, res in zip(credentials, results, strict=False):
+                        if isinstance(res, list) and res:
+                            batches.append(res)
+                            if first_ok_cred is None:
+                                first_ok_cred = cred
+                        elif isinstance(res, Exception):
+                            logger.debug(
+                                "拉取模型列表失败(tier=%s): %s", cred[2], res
+                            )
+
+                models = self._merge_discovered_models(batches) if batches else []
+                if models:
+                    self._cached_models = models
+                    self._last_fetched_at = time.time()
+                    self._is_fallback = False
+                    logger.info(
+                        "已更新上游模型列表: count=%d (sources=%d)",
+                        len(models),
+                        len(batches),
+                    )
+                    if first_ok_cred is not None:
                         try:
                             await self._fetch_quota_models_via_http(
-                                effective_cookies,
-                                effective_auth_user,
-                                tier=effective_tier,
+                                first_ok_cred[0],
+                                first_ok_cred[1],
+                                tier=first_ok_cred[2],
                             )
                         except Exception as qe:
                             logger.debug("拉取配额分组列表失败: %s", qe)
-                        return models
-                except Exception as e:
-                    logger.debug("拉取模型列表失败: %s", e)
+                    return models
             if not self._cached_models:
                 self._cached_models = [dict(m) for m in _FALLBACK_MODELS]
                 self._last_fetched_at = time.time()
+                self._is_fallback = True
 
             return self._cached_models
 
@@ -366,22 +512,31 @@ class ModelDiscoveryService:
     async def get_model_by_id(
         self, model_id: str, session: GatewaySession | None = None
     ) -> Mapping[str, object] | None:
-        """根据 model_id 或模型别名获取单个模型元数据（含保底匹配）。"""
+        """根据 model_id 或模型别名获取单个模型元数据（含保底匹配与变体后缀兼容）。"""
+        from aistudio_api.application.enhancements import split_model_flags
+
         discovered = await self.get_models(session=session)
         clean_target = model_id.removeprefix("models/")
-        for model_info in discovered:
-            model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
-            model_clean_id = model_raw_id.removeprefix("models/")
-            if model_clean_id == clean_target:
-                return model_info
-            raw_aliases = model_info.get("aliases")
-            if isinstance(raw_aliases, list) and clean_target in raw_aliases:
-                return model_info
-        for model_info in _FALLBACK_MODELS:
-            model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
-            model_clean_id = model_raw_id.removeprefix("models/")
-            if model_clean_id == clean_target:
-                return model_info
+        base_target, _, _ = split_model_flags(clean_target)
+        candidates = (
+            [clean_target, base_target]
+            if base_target and base_target != clean_target
+            else [clean_target]
+        )
+        for target in candidates:
+            for model_info in discovered:
+                model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
+                model_clean_id = model_raw_id.removeprefix("models/")
+                if model_clean_id == target:
+                    return model_info
+                raw_aliases = model_info.get("aliases")
+                if isinstance(raw_aliases, list) and target in raw_aliases:
+                    return model_info
+            for model_info in _FALLBACK_MODELS:
+                model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
+                model_clean_id = model_raw_id.removeprefix("models/")
+                if model_clean_id == target:
+                    return model_info
         return None
 
     def get_cached_model_info(self, model_id: str) -> Mapping[str, object] | None:
@@ -554,7 +709,9 @@ class ModelDiscoveryService:
         *,
         tier: str = "Free",
     ) -> list[dict[str, object]]:
-        """通过 HTTP 客户端携带 SAPISIDHASH 拉取。"""
+        """通过 HTTP 客户端携带 SAPISIDHASH 拉取（自动翻页）。"""
+        import json
+
         import httpx
 
         headers = build_makersuite_headers(
@@ -566,11 +723,36 @@ class ModelDiscoveryService:
         from aistudio_api.config import settings
 
         url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
+        pages: list[list[dict[str, object]]] = []
+        seen_tokens: set[str] = set()
+        page_token: str | None = None
         async with httpx.AsyncClient(timeout=10.0, proxy=settings.proxy_url) as client:
-            resp = await client.post(url, headers=headers, content="[]")
-            if resp.status_code == 200:
-                return self._parse_raw_models(resp.json())
-        return []
+            for _ in range(10):
+                body = (
+                    "[]"
+                    if not page_token
+                    else json.dumps([None, page_token], separators=(",", ":"))
+                )
+                resp = await client.post(url, headers=headers, content=body)
+                if resp.status_code != 200:
+                    break
+                raw_json = resp.json()
+                parsed = self._parse_raw_models(raw_json)
+                if parsed:
+                    pages.append(parsed)
+                next_token = (
+                    raw_json[1].strip()
+                    if isinstance(raw_json, list)
+                    and len(raw_json) > 1
+                    and isinstance(raw_json[1], str)
+                    and raw_json[1].strip()
+                    else ""
+                )
+                if not next_token or next_token in seen_tokens:
+                    break
+                seen_tokens.add(next_token)
+                page_token = next_token
+        return self._merge_discovered_models(pages) if pages else []
 
     async def _fetch_quota_models_via_http(
         self,
@@ -721,19 +903,37 @@ class ModelDiscoveryService:
             paid = bool(len(item) > 77 and item[77] == 2)
             access_modes = _extract_int_list(item[82]) if len(item) > 82 else []
 
-            # 过滤支持内容生成或决策评估的模型
+            # 保留支持内容生成、决策、生图/视频/音乐/研究/嵌入等可用模型
+            allowed_methods = (
+                "generateContent",
+                "createDecision",
+                "predict",
+                "generateVideos",
+                "createInteraction",
+                "bidiGenerateContent",
+                "embedContent",
+                "batchEmbedContents",
+            )
+            allowed_tokens = (
+                "gemini",
+                "gemma",
+                "image",
+                "imagen",
+                "veo",
+                "lyria",
+                "omni",
+                "tts",
+                "decision",
+                "learnlm",
+                "deep-research",
+                "antigravity",
+                "nano-banana",
+                "embedding",
+            )
+            lowered_id = model_id.lower()
             if not any(
-                "generateContent" in str(m) or "createDecision" in str(m)
-                for m in methods
-            ) and not any(
-                "image" in model_id
-                or "veo" in model_id
-                or "lyria" in model_id
-                or "omni" in model_id
-                or "tts" in model_id
-                or "decision" in model_id
-                for _ in [0]
-            ):
+                any(allowed in str(m) for allowed in allowed_methods) for m in methods
+            ) and not any(tok in lowered_id for tok in allowed_tokens):
                 continue
 
             voices: list[str] = []

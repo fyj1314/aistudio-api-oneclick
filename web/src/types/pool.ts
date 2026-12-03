@@ -81,12 +81,7 @@ export interface QuotaResetUpdate {
 
 export interface AntiTruncationConfig {
   enabled: boolean
-  mode: 'tool' | 'tool_output' | 'text'
-  tool_name: string
-  max_rounds: number
-  continue_prompt: string
   ignore_client_max_tokens: boolean
-  thinking_level?: '' | 'minimal' | 'low' | 'medium' | 'high'
 }
 
 export interface FakeStreamConfig {

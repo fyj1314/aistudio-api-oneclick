@@ -1081,11 +1081,11 @@ async def pool_logs_clear() -> dict[str, object]:
 @protected_router.get("/pool/model-quotas")
 async def pool_model_quotas(
     runtime_state: RuntimeState = Depends(get_runtime_state),
-    chat_only: bool = True,
+    chat_only: bool = False,
 ) -> dict[str, object]:
-    """汇总号池内所有可用模型今日的剩余次数 / 总额度进度条数据（供首页直接展示）。"""
+    """汇总号池内所有可用模型（按原名模型聚合）今日的剩余次数 / 总额度进度条数据（供首页直接展示）。"""
     from aistudio_api.application.account_rotator import get_quota_reset_info
-    from aistudio_api.application.enhancements import is_chat_model
+    from aistudio_api.application.enhancements import is_chat_model, split_model_flags
     from aistudio_api.infrastructure.gateway.model_defaults import (
         resolve_tier_quota_limits,
     )
@@ -1103,7 +1103,9 @@ async def pool_model_quotas(
     model_entries: list[dict[str, object]] = []
     seen_ids: set[str] = set()
     for item in discovered:
-        mid = str(item.get("id") or item.get("name") or "").removeprefix("models/")
+        raw_mid = str(item.get("id") or item.get("name") or "").removeprefix("models/")
+        mid, _, _ = split_model_flags(raw_mid)
+        mid = mid or raw_mid
         if not mid or mid in seen_ids:
             continue
         is_chat = is_chat_model(mid)
@@ -1118,18 +1120,24 @@ async def pool_model_quotas(
             }
         )
 
-    # 若上游列表尚未拉取到，兜底展示号池已发生过调用的模型
+    # 若上游列表尚未拉取到，兜底展示号池已发生过调用的原名模型
     if not model_entries:
         for st in all_stats.values():
             today_models = st.get("today_models")
             if not isinstance(today_models, dict):
                 continue
-            for mid in today_models:
-                if mid not in seen_ids:
-                    seen_ids.add(mid)
-                    model_entries.append(
-                        {"id": mid, "displayName": mid, "chat": is_chat_model(mid)}
-                    )
+            for raw_mid in today_models:
+                mid, _, _ = split_model_flags(str(raw_mid).removeprefix("models/"))
+                mid = mid or str(raw_mid).removeprefix("models/")
+                if not mid or mid in seen_ids:
+                    continue
+                is_chat = is_chat_model(mid)
+                if chat_only and not is_chat:
+                    continue
+                seen_ids.add(mid)
+                model_entries.append(
+                    {"id": mid, "displayName": mid, "chat": is_chat}
+                )
 
     active_accounts = [
         acc

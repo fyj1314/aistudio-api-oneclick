@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -139,6 +140,24 @@ def normalize_model_name(model: str) -> str:
 
 
 _normalize_model_name = normalize_model_name
+
+_HYDROGEN_MODEL_RE = re.compile(
+    r"^(?:models/)?gemini-4-hydrogen(?:-google)?$", re.IGNORECASE
+)
+_NEON_MODEL_RE = re.compile(r"^(?:models/)?gemini-4-neon(?:-google)?$", re.IGNORECASE)
+_GEMINI4_MODEL_RE = re.compile(r"^(?:models/)?gemini-4(?:-|$)", re.IGNORECASE)
+
+
+def is_hydrogen_model(model: str | None) -> bool:
+    return bool(model and _HYDROGEN_MODEL_RE.match(str(model).strip()))
+
+
+def is_neon_model(model: str | None) -> bool:
+    return bool(model and _NEON_MODEL_RE.match(str(model).strip()))
+
+
+def is_gemini4_model(model: str | None) -> bool:
+    return bool(model and _GEMINI4_MODEL_RE.match(str(model).strip()))
 
 
 def _coerce_thinking_level(value: object) -> ThinkingLevel:
@@ -417,15 +436,12 @@ def _default_config() -> dict[str, object]:
             },
         },
         "enhancements": {
-            # 抗截断：注入轻量 reply(text=...) 工具输出正文，保留正常长度上限并配 1s 心跳保活
+            # 抗截断：正文塞进 output_text 的函数参数（content），单次请求、不续写；
+            # 只对显式点名的 -抗截断 变体生效，真流式 / 假流式不改请求。
             "anti_truncation": {
                 "enabled": True,
-                "mode": "tool_output",
-                "tool_name": "reply",
-                "max_rounds": 0,
+                "tool_name": "output_text",
                 "ignore_client_max_tokens": True,
-                "thinking_level": "",
-                "continue_prompt": "请紧接着上文被截断的位置继续输出，不要重复已经写过的内容，也不要添加任何解释。",
             },
             # 假流式：上游用非流式拿完整结果，再由网关切块按 SSE 推给客户端
             "fake_stream": {
@@ -433,12 +449,11 @@ def _default_config() -> dict[str, object]:
                 "chunk_chars": 24,
                 "chunk_delay_ms": 0,
             },
-            # 模型列表：SillyTavern 等客户端下拉框只能显示约 60 条，
-            # 太长会导致后面的模型选不到，所以默认只列对话模型并做上限保护。
+            # 模型列表：默认放开全部模型与基础原名，不做 60 条截断。
             "model_list": {
-                "chat_only": True,
-                "include_base": False,
-                "max_entries": 60,
+                "chat_only": False,
+                "include_base": True,
+                "max_entries": 0,
             },
         },
         "tier_quotas": {
@@ -1179,14 +1194,11 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                 raise ValueError("enhancements.anti_truncation 必须是字典结构")
             if "enabled" in at and not isinstance(at["enabled"], bool):
                 raise ValueError("enhancements.anti_truncation.enabled 必须是布尔值")
-            mode_val = at.get("mode")
-            if mode_val is not None and str(mode_val).strip().lower() not in (
-                "tool_output",
-                "tool",
-                "text",
+            if "ignore_client_max_tokens" in at and not isinstance(
+                at["ignore_client_max_tokens"], bool
             ):
                 raise ValueError(
-                    "enhancements.anti_truncation.mode 只能是 tool_output / tool / text"
+                    "enhancements.anti_truncation.ignore_client_max_tokens 必须是布尔值"
                 )
             tool_name_val = at.get("tool_name")
             if tool_name_val is not None and (
@@ -1195,26 +1207,8 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                 raise ValueError(
                     "enhancements.anti_truncation.tool_name 必须是非空字符串"
                 )
-            rounds = at.get("max_rounds")
-            if rounds is not None and (
-                not isinstance(rounds, int)
-                or isinstance(rounds, bool)
-                or not 0 <= rounds <= 10
-            ):
-                raise ValueError(
-                    "enhancements.anti_truncation.max_rounds 必须是 0~10 的整数"
-                )
-            tl = at.get("thinking_level")
-            if tl is not None and str(tl).strip().lower() not in (
-                "",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-            ):
-                raise ValueError(
-                    "enhancements.anti_truncation.thinking_level 只能为空或 minimal/low/medium/high"
-                )
+            # 旧配置里的 mode / max_rounds / continue_prompt 已不再生效（续写已下线），
+            # 但允许原样存在（不报错），方便老 config.yaml 平滑升级。
         fs = enh.get("fake_stream")
         if fs is not None:
             if not isinstance(fs, dict):

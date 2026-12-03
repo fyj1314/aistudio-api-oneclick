@@ -303,6 +303,201 @@ def _convert_response_format(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _normalize_openai_effort(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return {0: "none", 1: "low", 2: "medium", 3: "high", 4: "minimal"}.get(
+            raw, str(raw)
+        )
+    if not isinstance(raw, str):
+        return None
+    label = raw.strip().lower()
+    if not label or label in ("auto", "dynamic", "default"):
+        return None
+    if label in ("xhigh", "max", "very_high", "very-high"):
+        return "high"
+    return label
+
+
+def _coerce_int_param(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped and (
+            stripped.isdigit()
+            or (stripped[0] in "+-" and stripped[1:].isdigit())
+        ):
+            return int(stripped)
+    return None
+
+
+def _extract_thinking_params(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any] | list[Any] | None, str | None]:
+    """从 OpenAI 及常见兼容扩展字段中提取思考强度配置。
+
+    兼容：
+    - ``reasoning_effort`` / ``reasoningEffort``（含 ``xhigh``/``max`` 映射为 ``high``，``auto``/``dynamic`` 留空交由上游默认）
+    - ``reasoning`` 对象（``{"effort": ...}`` / ``{"max_tokens": ...}`` / ``{"budget_tokens": ...}`` / ``{"enabled": false}``）
+    - ``thinking`` 对象/布尔/字符串（Anthropic / DeepSeek 风格：``{"type": "enabled", "budget_tokens": ...}`` 等）
+    - 顶层或嵌套在 ``google`` / ``generationConfig`` / ``extra_body`` 下的
+      ``thinkingConfig`` / ``thinking_config`` / ``thinkingLevel`` / ``thinking_level`` / ``thinkingBudget`` / ``thinking_budget``
+    """
+    containers: list[dict[str, Any]] = [payload]
+    for key in ("generationConfig", "generation_config", "google"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    extra_body = payload.get("extra_body")
+    if isinstance(extra_body, dict):
+        containers.append(extra_body)
+        for key in ("generationConfig", "generation_config", "google"):
+            nested = extra_body.get(key)
+            if isinstance(nested, dict):
+                containers.append(nested)
+
+    thinking_config: dict[str, Any] | list[Any] | None = None
+    effort: str | None = None
+
+    for box in containers:
+        raw_tc = box.get("thinkingConfig")
+        if raw_tc is None:
+            raw_tc = box.get("thinking_config")
+        if isinstance(raw_tc, list):
+            return list(raw_tc), None
+        if isinstance(raw_tc, dict):
+            tc = dict(raw_tc)
+            if "budget_tokens" in tc and not any(
+                k in tc for k in ("thinkingBudget", "thinking_budget", "budget")
+            ):
+                tc["thinkingBudget"] = tc["budget_tokens"]
+            raw_tc_effort = tc.get("effort")
+            if raw_tc_effort is not None and not any(
+                k in tc for k in ("thinkingLevel", "thinking_level", "level")
+            ):
+                mapped = _normalize_openai_effort(raw_tc_effort)
+                if mapped is not None:
+                    tc["thinkingLevel"] = mapped
+            raw_tc_level = tc.get(
+                "thinkingLevel", tc.get("thinking_level", tc.get("level"))
+            )
+            if isinstance(raw_tc_level, str):
+                mapped = _normalize_openai_effort(raw_tc_level)
+                if mapped is None:
+                    tc.pop("thinkingLevel", None)
+                    tc.pop("thinking_level", None)
+                    tc.pop("level", None)
+                else:
+                    tc["thinkingLevel"] = mapped
+            thinking_config = tc
+            break
+
+    if thinking_config is None:
+        tc_built: dict[str, Any] = {}
+        for box in containers:
+            raw_level = box.get("thinkingLevel")
+            if raw_level is None:
+                raw_level = box.get("thinking_level")
+            if raw_level is not None and "thinkingLevel" not in tc_built:
+                mapped = _normalize_openai_effort(raw_level)
+                if mapped is not None:
+                    tc_built["thinkingLevel"] = mapped
+            raw_budget = box.get("thinkingBudget")
+            if raw_budget is None:
+                raw_budget = box.get("thinking_budget")
+            budget = _coerce_int_param(raw_budget)
+            if budget is not None and "thinkingBudget" not in tc_built:
+                tc_built["thinkingBudget"] = budget
+        if tc_built:
+            thinking_config = tc_built
+
+    if thinking_config is None:
+        for box in containers:
+            raw_thinking = box.get("thinking")
+            if isinstance(raw_thinking, bool):
+                if raw_thinking is False:
+                    thinking_config = {"thinkingLevel": "NONE"}
+                    break
+            elif isinstance(raw_thinking, str):
+                mapped = _normalize_openai_effort(raw_thinking)
+                if mapped is not None:
+                    effort = mapped
+                    break
+            elif isinstance(raw_thinking, dict):
+                t_type = str(raw_thinking.get("type") or "").strip().lower()
+                t_enabled = raw_thinking.get("enabled")
+                if t_type == "disabled" or t_enabled is False:
+                    thinking_config = {"thinkingLevel": "NONE"}
+                    break
+                t_level = _normalize_openai_effort(
+                    raw_thinking.get("thinkingLevel")
+                    or raw_thinking.get("thinking_level")
+                    or raw_thinking.get("level")
+                    or raw_thinking.get("effort")
+                )
+                t_budget = _coerce_int_param(
+                    raw_thinking.get("budget_tokens")
+                    if raw_thinking.get("budget_tokens") is not None
+                    else raw_thinking.get(
+                        "thinkingBudget",
+                        raw_thinking.get("thinking_budget", raw_thinking.get("budget")),
+                    )
+                )
+                tc_from_thinking: dict[str, Any] = {}
+                if t_level is not None:
+                    tc_from_thinking["thinkingLevel"] = t_level
+                if t_budget is not None:
+                    tc_from_thinking["thinkingBudget"] = t_budget
+                if tc_from_thinking:
+                    tc_from_thinking.setdefault("includeThoughts", True)
+                    thinking_config = tc_from_thinking
+                    break
+
+    if thinking_config is None and effort is None:
+        for box in containers:
+            raw_reasoning = box.get("reasoning")
+            if isinstance(raw_reasoning, str):
+                mapped = _normalize_openai_effort(raw_reasoning)
+                if mapped is not None:
+                    effort = mapped
+                    break
+            elif isinstance(raw_reasoning, dict):
+                if raw_reasoning.get("enabled") is False:
+                    thinking_config = {"thinkingLevel": "NONE"}
+                    break
+                r_budget = _coerce_int_param(
+                    raw_reasoning.get("max_tokens")
+                    if raw_reasoning.get("max_tokens") is not None
+                    else raw_reasoning.get("budget_tokens")
+                )
+                r_effort = _normalize_openai_effort(raw_reasoning.get("effort"))
+                if r_budget is not None:
+                    tc_from_reasoning: dict[str, Any] = {"thinkingBudget": r_budget}
+                    if r_effort is not None:
+                        tc_from_reasoning["thinkingLevel"] = r_effort
+                    thinking_config = tc_from_reasoning
+                    break
+                if r_effort is not None:
+                    effort = r_effort
+                    break
+
+    if effort is None:
+        for box in containers:
+            raw_effort = box.get("reasoning_effort")
+            if raw_effort is None:
+                raw_effort = box.get("reasoningEffort")
+            mapped = _normalize_openai_effort(raw_effort)
+            if mapped is not None:
+                effort = mapped
+                break
+
+    return thinking_config, effort
+
+
 def openai_request_to_gemini(
     payload: dict[str, Any], model_id: str
 ) -> GeminiGenerateContentRequest:
@@ -423,9 +618,11 @@ def openai_request_to_gemini(
 
     generation.update(_convert_response_format(payload))
 
-    effort = payload.get("reasoning_effort")
-    if isinstance(effort, str) and effort.strip():
-        generation["reasoningEffort"] = effort.strip().lower()
+    thinking_config, effort = _extract_thinking_params(payload)
+    if thinking_config is not None:
+        generation["thinkingConfig"] = thinking_config
+    if effort is not None:
+        generation["reasoningEffort"] = effort
 
     tools, tool_config = _convert_tools(payload)
 
