@@ -148,18 +148,31 @@ onMounted(() => {
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2">
+          <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
             <label class="flex items-center justify-between font-semibold text-slate-800 cursor-pointer">
               <span>抗截断模式（-抗截断）</span>
               <input v-model="enh.anti_truncation.enabled" type="checkbox" class="h-4 w-4 accent-brand-600">
             </label>
             <p class="text-[11px] text-slate-500">
-              将正文包装进函数调用参数中一次性完整输出，适合长文与角色卡输出。
+              使用轻量 <code class="font-mono">reply(text)</code> 工具封装正文，保留正常长度上限（仅放开 &lt;1024 的极小限制），并提供 1 秒心跳保活与快速中断。
             </p>
             <label class="flex items-center gap-2 text-slate-600 cursor-pointer">
               <input v-model="enh.anti_truncation.ignore_client_max_tokens" type="checkbox" class="h-3.5 w-3.5 accent-brand-600">
-              <span>忽略客户端较小的 max_tokens 限制</span>
+              <span>仅放开极小 max_tokens (&lt;1024)，保留客户端正常上限防翻倍耗时</span>
             </label>
+            <div class="flex flex-wrap items-center gap-2 text-slate-600">
+              <span>默认思考深度限制：</span>
+              <select
+                v-model="enh.anti_truncation.thinking_level"
+                class="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs"
+              >
+                <option value="">不限制（跟随客户端/模型默认）</option>
+                <option value="low">LOW（大幅提速，推荐抗截断提速使用）</option>
+                <option value="medium">MEDIUM（速度与推理均衡）</option>
+                <option value="minimal">MINIMAL（极速少思考）</option>
+                <option value="high">HIGH（深度思考，耗时会明显变长）</option>
+              </select>
+            </div>
           </div>
 
           <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2">

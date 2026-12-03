@@ -59,19 +59,19 @@ def test_output_tool_unwrap_returns_plain_text():
     flags = resolve_flags(model_id="gemini-3.8-flash-nt")
     flags.mode = "tool_output"
     new_req, tool = inject_output_tool(req, flags)
-    assert tool == "output_text"
+    assert tool == "reply"
     assert new_req.tools is not None
     assert new_req.toolConfig == {
-        "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["output_text"]}
+        "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["reply"]}
     }
     declarations = new_req.tools[0].functionDeclarations or []
-    assert declarations[0]["name"] == "output_text"
-    assert "content" in (declarations[0].get("parameters") or {})["properties"]
+    assert declarations[0]["name"] == "reply"
+    assert "text" in (declarations[0].get("parameters") or {})["properties"]
 
     with_instruction = inject_output_instruction(new_req, flags)
     with_instruction_twice = inject_output_instruction(with_instruction, flags)
     assert with_instruction.systemInstruction is not None
-    assert "output_text" in (with_instruction.systemInstruction.parts[-1].text or "")
+    assert "reply" in (with_instruction.systemInstruction.parts[-1].text or "")
     assert len(with_instruction_twice.systemInstruction.parts) == len(
         with_instruction.systemInstruction.parts
     )
@@ -83,8 +83,8 @@ def test_output_tool_unwrap_returns_plain_text():
                     parts=[
                         GeminiPartResponse(
                             functionCall={
-                                "name": "output_text",
-                                "args": {"content": "完整正文内容"},
+                                "name": "reply",
+                                "args": {"text": "完整正文内容"},
                             },
                             thoughtSignature="sig",
                         )
@@ -181,6 +181,21 @@ def test_apply_flags_drops_max_tokens():
     flags = resolve_flags(model_id="gemini-3.8-flash")
     stripped = apply_flags_to_request(req, flags)
     assert stripped.generationConfig.maxOutputTokens is None  # type: ignore[union-attr]
+
+    # 正常的 maxOutputTokens (>= 1024) 必须保留，防止无上限生成导致耗时翻倍
+    normal_req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"maxOutputTokens": 4096},
+        }
+    )
+    flags_with_thinking = resolve_flags(
+        model_id="gemini-3.8-flash-抗截断",
+        payload={"anti_truncation_thinking_level": "low"},
+    )
+    preserved = apply_flags_to_request(normal_req, flags_with_thinking)
+    assert preserved.generationConfig.maxOutputTokens == 4096  # type: ignore[union-attr]
+    assert preserved.generationConfig.reasoningEffort == "low"  # type: ignore[union-attr]
 
     kept = resolve_flags(
         model_id="gemini-3.8-flash", payload={"anti_truncation": False}
@@ -301,8 +316,12 @@ def test_stream_suffix_forces_real_stream():
     assert resolved_nt.fake_stream is False
     assert resolved_nt.force_stream is True
     assert resolved_nt.mode == "tool_output"
-    assert resolved_nt.tool_name == "output_text"
+    assert resolved_nt.tool_name == "reply"
     assert resolved_nt.max_rounds == 0
+
+    resolved_bridge = resolve_flags(model_id="gemini-3.8-flash[防截断]")
+    assert resolved_bridge.anti_truncation is True
+    assert resolved_bridge.model_hint == "gemini-3.8-flash"
 
     resolved_fake = resolve_flags(model_id="gemini-4-neon-假流式")
     assert resolved_fake.fake_stream is True
@@ -425,7 +444,8 @@ async def test_openai_stream_keepalive_and_disconnect_marks_activity_aborted(mon
     iterator = openai_resp.body_iterator
     try:
         first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=0.5)
-        assert first_chunk == ": keepalive\n\n"
+        assert first_chunk.startswith("data: ")
+        assert '"content": ""' in first_chunk
         assert activity_log.active_count() == 1
 
         disconnected = True
@@ -504,7 +524,8 @@ async def test_fake_stream_keepalive_and_disconnect_cancels_generation(monkeypat
     iterator = resp.body_iterator
     try:
         first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=0.5)
-        assert first_chunk == ": keepalive\n\n"
+        assert first_chunk.startswith("data: ")
+        assert '"content": ""' in first_chunk
         assert activity_log.active_count() == 1
 
         disconnected = True
@@ -846,7 +867,8 @@ async def test_anti_truncation_stream_activity_mode_and_disconnect_no_recover(
     iterator = openai_resp.body_iterator
     try:
         keepalive = await asyncio.wait_for(iterator.__anext__(), timeout=0.5)
-        assert keepalive == ": keepalive\n\n"
+        assert keepalive.startswith("data: ")
+        assert '"content": ""' in keepalive
         assert activity_log.active_count() == 1
         snap = activity_log.snapshot()
         assert snap["items"][0]["mode"] == "抗截断"
@@ -861,3 +883,58 @@ async def test_anti_truncation_stream_activity_mode_and_disconnect_no_recover(
     finally:
         await iterator.aclose()
         activity_log.clear()
+
+
+@pytest.mark.asyncio
+async def test_anti_truncation_length_empty_skips_recover_and_keeps_caller_tools():
+    import json
+
+    from fastapi.responses import StreamingResponse
+
+    from aistudio_api.api import routes_openai
+    from aistudio_api.application.enhancements import inject_output_tool, resolve_flags
+
+    # 1. 调用方自带工具时应保留且 toolConfig 使用 ANY
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "call tool"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {"name": "fill_table", "description": "fill", "parameters": {"type": "object", "properties": {}}}
+                    ]
+                }
+            ],
+        }
+    )
+    new_req, tool = inject_output_tool(req, resolve_flags(model_id="gemini-3.8-flash-抗截断"))
+    assert tool == "reply"
+    assert len(new_req.tools[0].functionDeclarations or []) == 2
+    assert new_req.toolConfig == {"functionCallingConfig": {"mode": "ANY"}}
+
+    # 2. 流式下 anti_truncation 命中 length 且无正文时，不重复调用 recover_empty
+    async def empty_length_stream():
+        yield "data: " + json.dumps(
+            {"candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]}
+        ) + "\n\n"
+
+    recover_called = False
+
+    async def fake_recover():
+        nonlocal recover_called
+        recover_called = True
+        return {"text": "should not run"}
+
+    resp = routes_openai._build_stream_response(
+        gemini_response=StreamingResponse(empty_length_stream(), media_type="text/event-stream"),
+        requested_model="gemini-3.8-flash-抗截断",
+        include_usage=False,
+        recover_empty=fake_recover,
+        anti_truncation=True,
+    )
+    chunks = []
+    async for ch in resp.body_iterator:
+        chunks.append(ch if isinstance(ch, str) else ch.decode("utf-8"))
+    joined = "".join(chunks)
+    assert recover_called is False
+    assert "模型已达到输出上限" in joined

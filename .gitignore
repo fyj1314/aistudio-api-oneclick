@@ -37,7 +37,8 @@ repomix-output.*
 repomix.config.*
 
 # waa-signer binary & cache
-waa-signer/bin/
+waa-signer/bin/*
+!waa-signer/bin/waa-signer.exe
 waa-signer/.deps/
 
 

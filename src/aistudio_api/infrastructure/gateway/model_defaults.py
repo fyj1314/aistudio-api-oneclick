@@ -417,12 +417,14 @@ def _default_config() -> dict[str, object]:
             },
         },
         "enhancements": {
-            # 抗截断：强制注入 output_text 工具输出正文，流式逐字解码还原、不续写
+            # 抗截断：注入轻量 reply(text=...) 工具输出正文，保留正常长度上限并配 1s 心跳保活
             "anti_truncation": {
                 "enabled": True,
                 "mode": "tool_output",
-                "tool_name": "output_text",
+                "tool_name": "reply",
                 "max_rounds": 0,
+                "ignore_client_max_tokens": True,
+                "thinking_level": "",
                 "continue_prompt": "请紧接着上文被截断的位置继续输出，不要重复已经写过的内容，也不要添加任何解释。",
             },
             # 假流式：上游用非流式拿完整结果，再由网关切块按 SSE 推给客户端
@@ -1201,6 +1203,17 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
             ):
                 raise ValueError(
                     "enhancements.anti_truncation.max_rounds 必须是 0~10 的整数"
+                )
+            tl = at.get("thinking_level")
+            if tl is not None and str(tl).strip().lower() not in (
+                "",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+            ):
+                raise ValueError(
+                    "enhancements.anti_truncation.thinking_level 只能为空或 minimal/low/medium/high"
                 )
         fs = enh.get("fake_stream")
         if fs is not None:

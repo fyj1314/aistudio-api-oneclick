@@ -1472,7 +1472,8 @@ const curlExample = computed(() => {
               <th class="px-2.5 py-1.5 font-medium">模型</th>
               <th class="px-2.5 py-1.5 font-medium">方式</th>
               <th class="px-2.5 py-1.5 font-medium">结果</th>
-              <th class="px-2.5 py-1.5 font-medium text-right">Token（入/出）</th>
+              <th class="px-2.5 py-1.5 font-medium text-right">上行 Token</th>
+              <th class="px-2.5 py-1.5 font-medium text-right">下行 Token</th>
               <th class="px-2.5 py-1.5 font-medium text-right">耗时</th>
               <th class="px-2.5 py-1.5 font-medium">账号</th>
             </tr>
@@ -1495,7 +1496,13 @@ const curlExample = computed(() => {
                 <span v-if="item.error" class="ml-1 text-rose-500" :title="item.error">ⓘ</span>
               </td>
               <td class="whitespace-nowrap px-2.5 py-1.5 text-right font-mono text-gray-600">
-                {{ item.prompt_tokens }} / {{ item.completion_tokens }}
+                {{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}
+              </td>
+              <td
+                class="whitespace-nowrap px-2.5 py-1.5 text-right font-mono text-gray-600"
+                :title="item.total_tokens ? `总计 ${item.total_tokens.toLocaleString()} tokens` : ''"
+              >
+                {{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}
               </td>
               <td class="whitespace-nowrap px-2.5 py-1.5 text-right font-mono text-gray-600">
                 {{ fmtMs(item.duration_ms) }}

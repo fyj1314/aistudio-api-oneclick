@@ -27,10 +27,11 @@ logger = get_logger("enhancements")
 
 # 模型名后缀 → 能力开关（从右往左剥离，可叠加；中文后缀为主，英文后缀保留兼容）
 MODEL_SUFFIX_FLAGS: dict[str, dict[str, bool]] = {
-    # 中文（对外展示）
+    # 中文（对外展示与兼容后缀）
     "-流式": {"fake_stream": False, "force_stream": True, "anti_truncation": False},
     "-假流式": {"fake_stream": True, "force_stream": False, "anti_truncation": False},
     "-抗截断": {"anti_truncation": True, "fake_stream": False, "force_stream": True},
+    "[防截断]": {"anti_truncation": True, "fake_stream": False, "force_stream": True},
     "-不抗截断": {"anti_truncation": False},
     # 英文（兼容旧调用）
     "-nt": {"anti_truncation": True},
@@ -45,10 +46,12 @@ MODEL_SUFFIX_FLAGS: dict[str, dict[str, bool]] = {
 MODEL_VARIANTS: tuple[tuple[str, str, str], ...] = (
     ("流式", "流式", "真流式：上游 SSE 直通，首包快、适合聊天"),
     ("假流式", "假流式", "假流式：上游非流式取全量，完成后一次性推给客户端"),
-    ("抗截断", "抗截断", "抗截断：强制注入 output_text 工具输出正文，流式还原、不续写"),
+    ("抗截断", "抗截断", "抗截断：通过轻量 reply 工具输出正文，保留合理长度上限与 1s 心跳保活"),
 )
 
 DEFAULT_CONTINUE_PROMPT = "请紧接着上文被截断的位置继续输出，不要重复已经写过的内容。"
+_MIN_SAFE_OUTPUT_TOKENS = 1024
+_VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
 
 
 @dataclass(slots=True)
@@ -56,15 +59,15 @@ class EnhancementFlags:
     """一次请求实际生效的增强开关。"""
 
     anti_truncation: bool = True
-    # tool_output = 强制注入 output_text 工具把正文写进参数并流式还原（单次请求，不续写）；
+    # tool_output = 强制注入 reply/output_text 工具把正文写进参数；
     # text = 截断后追加消息续写
     mode: str = "tool_output"
-    tool_name: str = "output_text"
+    tool_name: str = "reply"
     max_rounds: int = 0
     continue_prompt: str = DEFAULT_CONTINUE_PROMPT
-    # 抗截断开启时默认丢掉下游传入的 maxOutputTokens 上限，
-    # 因为上游把思维链也计入该上限，很容易「想完就没了」。
+    # 仅在客户端 maxOutputTokens 过小 (< 1024) 时清空，避免正常上限 (如 4096) 被抹掉后翻倍耗时
     drop_max_tokens: bool = True
+    thinking_level: str = ""
     fake_stream: bool = False
     force_stream: bool = False
     chunk_chars: int = 24
@@ -95,60 +98,85 @@ def _config_section() -> tuple[dict[str, object], dict[str, object]]:
 
 
 def apply_flags_to_request(req: object, flags: EnhancementFlags) -> object:
-    """按增强开关调整请求：抗截断开启时丢弃下游的 maxOutputTokens 上限。
+    """按增强开关调整请求：仅放大过小的 maxOutputTokens (<1024)，保留合理上限以防翻倍耗时。
 
-    上游（AI Studio）会把思维链 token 计入 maxOutputTokens，客户端传 600 时
-    经常「思考完就没了」，表现为正文被截断。这里默认去掉该上限，
-    让模型自己决定输出长度，再配合续写兜底。
+    同时支持为抗截断模式配置可选 thinking_level（当客户端未显式指定时生效）。
     """
-    if not flags.anti_truncation or not flags.drop_max_tokens:
+    if not flags.anti_truncation:
         return req
+    from aistudio_api.api.schemas import GeminiGenerationConfig
+
     generation_config = getattr(req, "generationConfig", None)
+    updates: dict[str, object] = {}
+
+    if flags.drop_max_tokens and generation_config is not None:
+        max_out = getattr(generation_config, "maxOutputTokens", None)
+        if isinstance(max_out, int) and 0 < max_out < _MIN_SAFE_OUTPUT_TOKENS:
+            updates["maxOutputTokens"] = None
+
+    level = (flags.thinking_level or "").strip().lower()
+    if level in _VALID_THINKING_LEVELS:
+        has_explicit_thinking = (
+            getattr(req, "reasoningEffort", None) is not None
+            or (
+                generation_config is not None
+                and (
+                    getattr(generation_config, "thinkingConfig", None) is not None
+                    or getattr(generation_config, "reasoningEffort", None) is not None
+                )
+            )
+        )
+        if not has_explicit_thinking:
+            updates["reasoningEffort"] = level
+
+    if not updates:
+        return req
     if generation_config is None:
-        return req
-    if getattr(generation_config, "maxOutputTokens", None) is None:
-        return req
-    updated = generation_config.model_copy(update={"maxOutputTokens": None})
-    return req.model_copy(update={"generationConfig": updated})
+        updated_gc = GeminiGenerationConfig(**updates)
+    else:
+        updated_gc = generation_config.model_copy(update=updates)
+    return req.model_copy(update={"generationConfig": updated_gc})
 
 
 CONTINUE_TOOL_DESCRIPTION = (
-    "继续输出工具。当本轮回答尚未写完、但已经接近输出长度上限时调用它，"
-    "调用后立即结束本轮输出；网关会自动把已输出内容与后续内容无缝拼接，"
-    "其间不要重复已经写过的内容，也不要输出任何解释或道歉。"
-    "回答已经完整时绝对不要调用本工具。"
+    "Continue outputting from where the previous turn approached the length limit."
 )
 
-OUTPUT_TOOL_DESCRIPTION = (
-    "唯一正文出口：把对用户的完整回答直接写进 content 参数（支持 markdown 与代码块），"
-    "一次写完，勿输出额外说明或重复正文。"
-)
+OUTPUT_TOOL_DESCRIPTION = "Deliver the complete reply to the user."
 
 OUTPUT_TOOL_INSTRUCTION = (
-    "【输出规则】必须调用 `{tool}` 工具输出完整回答，将全部正文写入 content 参数，"
-    "不要在工具外直接输出正文。"
+    "Deliver your entire reply by calling {tool}({param}=...). "
+    "Put the complete reply in {param}; write nothing outside the call."
+)
+
+OUTPUT_TOOL_WITH_TOOLS_INSTRUCTION = (
+    "Whenever you write to the user, deliver that entire text by calling {tool}({param}=...) "
+    "and write nothing outside the call. The other tools stay available; call them as usual whenever they are needed."
 )
 
 CONTINUE_TOOL_INSTRUCTION = (
-    "【输出长度协作规则】当你判断回答较长、可能在本轮写不完时，"
-    "请在接近长度上限前调用 `{tool}` 工具暂停本轮，下一轮会被自动接上继续输出；"
-    "调用后不要写任何说明文字，也不要回顾上文。"
+    "If the answer is too long to finish in one turn, call `{tool}` near the limit so the next turn continues seamlessly."
 )
 
 
+def _tool_param_name(tool_name: str) -> str:
+    return "text" if tool_name.strip() == "reply" else "content"
+
+
 def _output_tool_declaration(name: str) -> dict[str, object]:
+    param_name = _tool_param_name(name)
     return {
         "name": name,
         "description": OUTPUT_TOOL_DESCRIPTION,
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "content": {
-                    "type": "STRING",
-                    "description": "对用户的完整回答正文（可含 markdown/代码块），一次性写完。",
+                param_name: {
+                    "type": "string",
+                    "description": "The full reply, nothing omitted.",
                 }
             },
-            "required": ["content"],
+            "required": [param_name],
         },
     }
 
@@ -204,8 +232,11 @@ def inject_output_tool(
         tools = [*tools, GeminiTool(functionDeclarations=[declaration])]
 
     updates: dict[str, object] = {"tools": tools}
+    has_other_tools = not (
+        len(tools) == 1 and len(getattr(tools[0], "functionDeclarations", None) or []) == 1
+    )
     if not isinstance(tool_config, dict):
-        if len(tools) == 1 and len(getattr(tools[0], "functionDeclarations", None) or []) == 1:
+        if not has_other_tools:
             updates["toolConfig"] = {
                 "functionCallingConfig": {
                     "mode": "ANY",
@@ -213,14 +244,15 @@ def inject_output_tool(
                 }
             }
         else:
-            updates["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+            # 对齐 uncut-bridge：保留调用方自带工具的同时强制走工具通道，避免退回纯文本被跳过
+            updates["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
     new_req = req.model_copy(update=updates)
     logger.debug("已注入正文输出工具: %s", flags.tool_name)
     return new_req, flags.tool_name
 
 
 def inject_output_instruction(req: object, flags: EnhancementFlags) -> object:
-    """在 systemInstruction 末尾补一条「正文必须走工具参数」的规则。"""
+    """在 systemInstruction 末尾补一条简短的「正文走工具参数」规则（对照 uncut-bridge 精简词条）。"""
     mode = (flags.mode or "").strip().lower()
     if (
         not flags.anti_truncation
@@ -230,7 +262,17 @@ def inject_output_instruction(req: object, flags: EnhancementFlags) -> object:
         return req
     from aistudio_api.api.schemas import GeminiContent, GeminiPart
 
-    text = OUTPUT_TOOL_INSTRUCTION.format(tool=flags.tool_name)
+    param_name = _tool_param_name(flags.tool_name)
+    tools = list(getattr(req, "tools", None) or [])
+    total_decls = sum(
+        len(getattr(t, "functionDeclarations", None) or []) for t in tools
+    )
+    template = (
+        OUTPUT_TOOL_WITH_TOOLS_INSTRUCTION
+        if total_decls > 1
+        else OUTPUT_TOOL_INSTRUCTION
+    )
+    text = template.format(tool=flags.tool_name, param=param_name)
     current = getattr(req, "systemInstruction", None)
     if current is None:
         content = GeminiContent(role="system", parts=[GeminiPart(text=text)])
@@ -686,12 +728,12 @@ def resolve_flags(
 
     flags = EnhancementFlags(
         anti_truncation=bool(at_cfg.get("enabled", True)),
-        mode=str(at_cfg.get("mode") or "tool").strip().lower(),
-        tool_name=str(at_cfg.get("tool_name") or "continue_generation").strip()
-        or "continue_generation",
-        max_rounds=_int(at_cfg.get("max_rounds"), 3),
+        mode=str(at_cfg.get("mode") or "tool_output").strip().lower(),
+        tool_name=str(at_cfg.get("tool_name") or "reply").strip() or "reply",
+        max_rounds=_int(at_cfg.get("max_rounds"), 0),
         continue_prompt=str(at_cfg.get("continue_prompt") or DEFAULT_CONTINUE_PROMPT),
         drop_max_tokens=bool(at_cfg.get("ignore_client_max_tokens", True)),
+        thinking_level=str(at_cfg.get("thinking_level") or "").strip().lower(),
         fake_stream=bool(fs_cfg.get("enabled", False)),
         chunk_chars=max(1, _int(fs_cfg.get("chunk_chars"), 24)),
         chunk_delay_ms=max(0, _int(fs_cfg.get("chunk_delay_ms"), 0)),
@@ -726,6 +768,11 @@ def resolve_flags(
                 1, _int(payload.get("fake_stream_chunk_chars"), flags.chunk_chars)
             )
             flags.sources.append("request:fake_stream_chunk_chars")
+        if "anti_truncation_thinking_level" in payload:
+            lvl = str(payload.get("anti_truncation_thinking_level") or "").strip().lower()
+            if lvl in _VALID_THINKING_LEVELS or lvl == "":
+                flags.thinking_level = lvl
+                flags.sources.append("request:anti_truncation_thinking_level")
 
     return flags
 

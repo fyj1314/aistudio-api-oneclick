@@ -378,7 +378,9 @@ usePolling(() => {
               <th class="px-3 py-2 font-medium">模型</th>
               <th class="px-3 py-2 font-medium">协议</th>
               <th class="px-3 py-2 font-medium">结果</th>
-              <th class="px-3 py-2 font-medium text-right">Token</th>
+              <th class="px-3 py-2 font-medium text-right">上行 Token</th>
+              <th class="px-3 py-2 font-medium text-right">下行 Token</th>
+              <th class="px-3 py-2 font-medium text-right">总 Token</th>
               <th class="px-3 py-2 font-medium text-right">耗时</th>
               <th class="px-3 py-2 font-medium">账号</th>
             </tr>
@@ -393,7 +395,9 @@ usePolling(() => {
                   {{ activityStatusOf(item).label }}
                 </span>
               </td>
-              <td class="px-3 py-2 text-right text-slate-600">{{ item.total_tokens || '-' }}</td>
+              <td class="px-3 py-2 text-right text-slate-600 whitespace-nowrap">{{ item.prompt_tokens ? item.prompt_tokens.toLocaleString() : '-' }}</td>
+              <td class="px-3 py-2 text-right text-slate-600 whitespace-nowrap">{{ item.completion_tokens ? item.completion_tokens.toLocaleString() : '-' }}</td>
+              <td class="px-3 py-2 text-right text-slate-500 whitespace-nowrap">{{ item.total_tokens ? item.total_tokens.toLocaleString() : '-' }}</td>
               <td class="px-3 py-2 text-right text-slate-500">{{ fmtMs(item.duration_ms) }}</td>
               <td class="px-3 py-2 text-slate-600 truncate max-w-[180px]">{{ item.account_email || item.account_id || '-' }}</td>
             </tr>

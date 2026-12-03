@@ -160,8 +160,12 @@ EMPTY_FALLBACK_TEXT = (
     "网关已自动重试；若仍为空请直接重发，或改用 -假流式 变体/其他模型。）"
 )
 
+_ANTI_TRUNC_CUT_TEXT = (
+    "[防截断] 模型已达到输出上限，未能完整交出工具参数正文。"
+    "请重新生成、调低思考深度（thinking_level），或改用「-流式」直出模式。"
+)
 _EMPTY_RECOVERY_ROUNDS = 2
-_SSE_KEEPALIVE_INTERVAL_SECONDS = 10.0
+_SSE_KEEPALIVE_INTERVAL_SECONDS = 1.0
 
 
 def _build_stream_response(
@@ -172,6 +176,7 @@ def _build_stream_response(
     path: str = "/v1/chat/completions",
     request: Request | None = None,
     recover_empty: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+    anti_truncation: bool = False,
 ) -> StreamingResponse:
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -182,6 +187,23 @@ def _build_stream_response(
         last_usage: dict[str, Any] | None = None
         recovered_usage: dict[str, Any] | None = None
         visible_chunks = 0
+
+        def _keepalive_sse() -> str:
+            nonlocal role_sent
+            delta = (
+                {"role": "assistant", "content": ""}
+                if not role_sent
+                else {"content": ""}
+            )
+            role_sent = True
+            return _sse(
+                make_chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=requested_model,
+                    delta=delta,
+                )
+            )
 
         async def emit(delta: dict[str, Any]) -> AsyncGenerator[str, None]:
             nonlocal role_sent, visible_chunks
@@ -221,7 +243,8 @@ def _build_stream_response(
                     if request is not None and await request.is_disconnected():
                         client_disconnected = True
                         break
-                    yield ": keepalive\n\n"
+                    # 对齐 uncut-bridge：每秒发送空 JSON 增量保持客户端计时与连接活跃，同时 1s 内感知停止/重生成
+                    yield _keepalive_sse()
                     continue
                 task = pending_next
                 pending_next = None
@@ -290,8 +313,17 @@ def _build_stream_response(
             yield "data: [DONE]\n\n"
             return
 
+        # 抗截断工具模式因 MAX_TOKENS (length) 未闭合导致空回时直接提示，避免重复再等两轮翻倍耗时
+        if (
+            visible_chunks == 0
+            and anti_truncation
+            and finish_reason == "length"
+        ):
+            logger.warning("抗截断触及输出上限且正文为空: model=%s", requested_model)
+            async for chunk in emit({"content": _ANTI_TRUNC_CUT_TEXT}):
+                yield chunk
         # 上游 0 正文（安全拦截 / 空候选 / 首包即错误）时，先改用非流式重试拿真实内容。
-        if visible_chunks == 0 and recover_empty is not None:
+        elif visible_chunks == 0 and recover_empty is not None:
             logger.warning(
                 "上游流式返回空内容(finish=%s, error=%s)，切换非流式补偿重试",
                 finish_reason,
@@ -430,11 +462,14 @@ async def _fake_stream_response(
     )
 
     started = time.perf_counter()
+    chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
     gen_task = asyncio.create_task(
         generate_with_continuation(model_id, gemini_req, client, flags)
     )
 
     async def event_stream() -> AsyncGenerator[str, None]:
+        role_sent = False
         try:
             while not gen_task.done():
                 await asyncio.wait(
@@ -443,7 +478,19 @@ async def _fake_stream_response(
                 if not gen_task.done():
                     if request is not None and await request.is_disconnected():
                         return
-                    yield ": keepalive\n\n"
+                    yield _sse(
+                        make_chunk(
+                            chunk_id=chunk_id,
+                            created=created,
+                            model=requested_model,
+                            delta=(
+                                {"role": "assistant", "content": ""}
+                                if not role_sent
+                                else {"content": ""}
+                            ),
+                        )
+                    )
+                    role_sent = True
             try:
                 resp = await gen_task
                 content = gemini_response_to_openai(
@@ -482,10 +529,12 @@ async def _fake_stream_response(
             if not text and not tool_calls:
                 # 假流式同样是「一次非流式取全量」，空内容会让客户端判定整轮失败。
                 logger.warning("假流式上游空响应，返回兜底提示: model=%s", requested_model)
-                text = EMPTY_FALLBACK_TEXT
+                text = (
+                    _ANTI_TRUNC_CUT_TEXT
+                    if (flags.anti_truncation and finish_reason == "length")
+                    else EMPTY_FALLBACK_TEXT
+                )
                 finish_reason = "stop"
-            chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
-            created = int(time.time())
             delay = sleep_seconds_for_chunk(flags)
             # 当间隔为 0（默认假流式）时一次性推出整段正文，避免人工切片与逐片等待
             pieces = (
@@ -501,14 +550,16 @@ async def _fake_stream_response(
                 (time.perf_counter() - started) * 1000,
             )
 
-            yield _sse(
-                make_chunk(
-                    chunk_id=chunk_id,
-                    created=created,
-                    model=requested_model,
-                    delta={"role": "assistant"},
+            if not role_sent:
+                yield _sse(
+                    make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=requested_model,
+                        delta={"role": "assistant"},
+                    )
                 )
-            )
+                role_sent = True
             if isinstance(reasoning, str) and reasoning:
                 yield _sse(
                     make_chunk(
@@ -684,6 +735,7 @@ async def chat_completions(
             path=request.url.path,
             request=request,
             recover_empty=_recover_empty,
+            anti_truncation=flags.anti_truncation,
         )
 
     try:
@@ -697,6 +749,22 @@ async def chat_completions(
     text = message.get("content")
     tool_calls = message.get("tool_calls")
     if not (isinstance(text, str) and text) and not tool_calls:
+        if flags.anti_truncation and choice.get("finish_reason") == "length":
+            logger.warning("抗截断非流式触及输出上限且正文为空: model=%s", requested_model)
+            content = {
+                **content,
+                "choices": [
+                    {
+                        **choice,
+                        "message": {
+                            "role": "assistant",
+                            "content": _ANTI_TRUNC_CUT_TEXT,
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            return JSONResponse(content=content)
         recovered = await _recover_empty()
         if recovered:
             content = {
