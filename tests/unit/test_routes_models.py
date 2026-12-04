@@ -346,7 +346,7 @@ async def test_model_discovery_merges_tiers_and_paginates(tmp_path, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_client_lists_all_models_while_dashboard_shows_base_names(monkeypatch):
-    """/v1/models 放开条数并包含原名与非对话模型；/pool/model-quotas 仅展示原名模型。"""
+    """/v1/models 放开条数并仅返回流式/假流式/抗截断三变体（含非对话模型，不列原名）；/pool/model-quotas 仅展示原名模型。"""
     from types import SimpleNamespace
 
     from aistudio_api.api.routes_system import pool_model_quotas
@@ -367,11 +367,15 @@ async def test_client_lists_all_models_while_dashboard_shows_base_names(monkeypa
         resp = await client.get("/v1/models")
         assert resp.status_code == 200
         ids = [item["id"] for item in resp.json()["data"]]
-        # 27 个基础模型 × 4（原名 + 3 变体）= 108 条，不被 60 条截断
-        assert len(ids) == 27 * 4
-        assert "gemini-chat-24" in ids
-        assert "gemini-3.1-flash-image" in ids
-        assert "deep-research-preview-04-2026" in ids
+        # 27 个基础模型 × 3（流式 + 假流式 + 抗截断）= 81 条，不列裸原名，不被 60 条截断
+        assert len(ids) == 27 * 3
+        assert "gemini-chat-24" not in ids
+        assert "gemini-chat-24-流式" in ids
+        assert "gemini-3.1-flash-image" not in ids
+        assert "gemini-3.1-flash-image-流式" in ids
+        assert "gemini-3.1-flash-image-假流式" in ids
+        assert "deep-research-preview-04-2026" not in ids
+        assert "deep-research-preview-04-2026-抗截断" in ids
 
     # 控制面板模型额度详情只聚合显示原名模型，不展开后缀副本
     rt = SimpleNamespace(account_service=None, rotator=None, client=None)

@@ -51,7 +51,6 @@ from aistudio_api.application.enhancements import (
     inject_output_tool,
     output_tool_text,
     resolve_flags,
-    response_visible_text,
     unwrap_output_tool,
 )
 from aistudio_api.domain.errors import (
@@ -1971,7 +1970,8 @@ def _build_gemini_streaming_response(
             # 上游零正文（安全拦截 / 空候选 / 首包后立刻结束）：先用非流式补一次真实内容，
             # 补不到就给一句兜底提示，最后统一把 SAFETY 一类 finishReason 收敛成 STOP。
             if not has_yielded_data:
-                recovered_text = ""
+                recovered_parts: list[dict[str, object]] = []
+                recovered_text_len = 0
                 try:
                     recovered_resp = await _do_generate_content(model_path, req, client)
                 except Exception as rec_exc:
@@ -1980,25 +1980,39 @@ def _build_gemini_streaming_response(
                     )
                     recovered_resp = None
                 if recovered_resp is not None:
-                    recovered_text = response_visible_text(recovered_resp)
+                    for cand in recovered_resp.candidates or []:
+                        if not cand.content or not cand.content.parts:
+                            continue
+                        for part in cand.content.parts:
+                            dumped = part.model_dump(mode="json", exclude_none=True)
+                            if dumped:
+                                recovered_parts.append(dumped)
+                                if not part.thought and isinstance(part.text, str):
+                                    streamed_text_parts.append(part.text)
+                                    recovered_text_len += len(part.text)
                     if recovered_resp.usageMetadata is not None:
                         final_usage = _accumulate_usage(
                             final_usage, recovered_resp.usageMetadata
                         )
-                if recovered_text:
-                    chunk = format_sse_event(
-                        "body",
-                        recovered_text,
-                        model_version=target_model,
-                        response_id=latest_response_id,
-                    )
-                    if chunk:
-                        streamed_text_parts.append(recovered_text)
-                        yield chunk
+                if recovered_parts:
+                    rec_payload: dict[str, object] = {
+                        "candidates": [
+                            {
+                                "content": {"role": "model", "parts": recovered_parts},
+                                "index": 0,
+                            }
+                        ]
+                    }
+                    if target_model:
+                        rec_payload["modelVersion"] = target_model
+                    if latest_response_id:
+                        rec_payload["responseId"] = latest_response_id
+                    yield "data: " + json.dumps(rec_payload, ensure_ascii=False) + "\n\n"
                     logger.info(
-                        "流式空响应补偿成功: model=%s, 字符=%d",
+                        "流式空响应补偿成功: model=%s, parts=%d, 字符=%d",
                         target_model,
-                        len(recovered_text),
+                        len(recovered_parts),
+                        recovered_text_len,
                     )
                 else:
                     chunk = format_sse_event(

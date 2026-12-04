@@ -63,7 +63,7 @@ enhancements:
     chunk_delay_ms: 0
   model_list:
     chat_only: false
-    include_base: true
+    include_base: false
     max_entries: 0
 paid_model_rules:
   ultra_required:
@@ -80,6 +80,7 @@ paid_model_rules:
     - argon
     - image
     - imagen
+    - nano-banana
     - gemini-3.1-pro
     required_tiers:
     - Pro
@@ -93,6 +94,7 @@ model_defaults:
       contains:
       - image
       - imagen
+      - nano-banana
     is_image_model: true
     disable_safety_settings: true
   - name: video_models
@@ -181,6 +183,7 @@ tier_quotas:
         contains:
         - image
         - imagen
+        - nano-banana
       daily_limit: 50
     flash_models:
       match:
@@ -216,6 +219,7 @@ tier_quotas:
         contains:
         - image
         - imagen
+        - nano-banana
       daily_limit: 200
     video_models:
       match:
@@ -254,6 +258,7 @@ tier_quotas:
         contains:
         - image
         - imagen
+        - nano-banana
       daily_limit: 200
     video_models:
       match:

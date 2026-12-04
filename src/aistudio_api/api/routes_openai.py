@@ -23,6 +23,7 @@ from aistudio_api.api.dependencies import get_client, get_runtime_state
 from aistudio_api.api.schemas import (
     GeminiContent,
     GeminiGenerateContentRequest,
+    GeminiGenerationConfig,
     GeminiPart,
 )
 from aistudio_api.application.enhancements import (
@@ -509,21 +510,26 @@ async def _fake_stream_response(
             usage = content.get("usage")
             finish_reason = choice.get("finish_reason") or "stop"
             raw_content = message.get("content")
-            text = raw_content if isinstance(raw_content, str) else ""
             reasoning = message.get("reasoning_content")
             tool_calls = message.get("tool_calls")
-            if not text and not tool_calls:
+            has_content = bool(raw_content) if isinstance(raw_content, (str, list)) else False
+            if not has_content and not tool_calls:
                 # 假流式同样是「一次非流式取全量」，空内容会让客户端判定整轮失败。
                 logger.warning("假流式上游空响应，返回兜底提示: model=%s", requested_model)
-                text = EMPTY_FALLBACK_TEXT
+                raw_content = EMPTY_FALLBACK_TEXT
                 finish_reason = "stop"
             delay = sleep_seconds_for_chunk(flags)
-            # 当间隔为 0（默认假流式）时一次性推出整段正文，避免人工切片与逐片等待
-            pieces = (
-                ([text] if text else [])
-                if (delay <= 0 or flags.chunk_chars <= 0)
-                else split_text_for_stream(text, flags.chunk_chars)
-            )
+            # 当间隔为 0（默认假流式）或包含 base64 媒体数据时一次性推出，避免切碎图片/音频载荷
+            if isinstance(raw_content, list):
+                pieces: list[Any] = [raw_content]
+            else:
+                text = raw_content if isinstance(raw_content, str) else ""
+                has_base64_media = "data:" in text and ";base64," in text
+                pieces = (
+                    ([text] if text else [])
+                    if (delay <= 0 or flags.chunk_chars <= 0 or has_base64_media)
+                    else split_text_for_stream(text, flags.chunk_chars)
+                )
             logger.info(
                 "假流式响应: model=%s, 字符=%d, 切片=%d, 用时=%.1fms",
                 requested_model,
@@ -634,6 +640,19 @@ async def chat_completions(
 
     try:
         model_id = resolve_model_id(flags.model_hint or requested_model)
+        lower_model = model_id.lower()
+        if "decision" in lower_model:
+            return _error_response(
+                400,
+                f"模型 {model_id} 为决策评估模型，不支持 /v1/chat/completions；请改用原生端点 POST /v1beta/decisions",
+                request=request,
+            )
+        if "embedding" in lower_model:
+            return _error_response(
+                400,
+                f"模型 {model_id} 为嵌入模型，不支持 /v1/chat/completions 对话接口；当前上游 MakerSuite 网关仅支持 GenerateContent / CountTokens / CreateDecision",
+                request=request,
+            )
         gemini_req = openai_request_to_gemini(payload, model_id)
     except ValueError as exc:
         return _error_response(400, str(exc), request=request)
@@ -674,18 +693,19 @@ async def chat_completions(
             message = chat["choices"][0]["message"]
             text = message.get("content")
             tool_calls = message.get("tool_calls")
-            if (isinstance(text, str) and text) or (
+            has_text = isinstance(text, (str, list)) and bool(text)
+            if has_text or (
                 isinstance(tool_calls, list) and tool_calls
             ):
                 logger.info(
                     "空响应补偿成功(%d/%d): 字符=%d, tool_calls=%d",
                     round_index + 1,
                     _EMPTY_RECOVERY_ROUNDS,
-                    len(text) if isinstance(text, str) else 0,
+                    len(text) if isinstance(text, (str, list)) else 0,
                     len(tool_calls) if isinstance(tool_calls, list) else 0,
                 )
                 return {
-                    "text": text if isinstance(text, str) else "",
+                    "text": text if isinstance(text, (str, list)) else "",
                     "tool_calls": tool_calls,
                     "usage": chat.get("usage"),
                 }
@@ -733,7 +753,7 @@ async def chat_completions(
     message = choice["message"]
     text = message.get("content")
     tool_calls = message.get("tool_calls")
-    if not (isinstance(text, str) and text) and not tool_calls:
+    if not (isinstance(text, (str, list)) and bool(text)) and not tool_calls:
         recovered = await _recover_empty()
         if recovered:
             content = {
@@ -876,12 +896,18 @@ async def images_generations(
     if not isinstance(prompt, str) or not prompt.strip():
         return _error_response(400, "prompt 不能为空", request=request)
     requested_model = str(payload.get("model") or DEFAULT_IMAGE_MODEL)
-    if "image" not in requested_model.lower():
+    lower_req_model = requested_model.lower()
+    if (
+        "image" not in lower_req_model
+        and "imagen" not in lower_req_model
+        and "nano-banana" not in lower_req_model
+    ):
         requested_model = DEFAULT_IMAGE_MODEL
     model_id = resolve_model_id(requested_model)
 
     gemini_req = GeminiGenerateContentRequest(
         contents=[GeminiContent(role="user", parts=[GeminiPart(text=prompt)])],
+        generationConfig=GeminiGenerationConfig(responseModalities=["TEXT", "IMAGE"]),
     )
     try:
         resp = await _do_generate_content(model_id, gemini_req, client)

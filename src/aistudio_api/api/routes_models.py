@@ -79,7 +79,7 @@ def _model_list_options(*, full: bool = False) -> dict[str, object]:
     """模型列表展开参数（默认按 config.yaml enhancements.model_list 读取）。"""
     if full:
         return {
-            "include_base": True,
+            "include_base": False,
             "chat_only": False,
             "max_entries": 0,
         }
@@ -94,7 +94,7 @@ def _model_list_options(*, full: bool = False) -> dict[str, object]:
     except (TypeError, ValueError):
         max_entries = 0
     return {
-        "include_base": bool(opts.get("include_base", True)),
+        "include_base": bool(opts.get("include_base", False)),
         "chat_only": bool(opts.get("chat_only", False)),
         "max_entries": max(0, max_entries),
     }

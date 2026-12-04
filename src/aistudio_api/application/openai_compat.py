@@ -40,10 +40,14 @@ GOOGLE_MODEL_HINTS: tuple[str, ...] = (
     "hydrogen",
     "argon",
     "carbon",
+    "neon",
     "learnlm",
     "deep-research",
     "omni",
     "nano-banana",
+    "lyria",
+    "antigravity",
+    "robotics",
     "maas",
 )
 
@@ -624,6 +628,24 @@ def openai_request_to_gemini(
     if effort is not None:
         generation["reasoningEffort"] = effort
 
+    # OpenAI Chat 接口不会主动带 responseModalities；生图模型默认按 TEXT+IMAGE 输出模态请求上游
+    try:
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            resolve_model_defaults,
+        )
+
+        lower_id = model_id.lower()
+        is_image = (
+            resolve_model_defaults(model_id).is_image_model
+            or "image" in lower_id
+            or "imagen" in lower_id
+            or "nano-banana" in lower_id
+        )
+        if is_image and "responseModalities" not in generation:
+            generation["responseModalities"] = ["TEXT", "IMAGE"]
+    except Exception:
+        pass
+
     tools, tool_config = _convert_tools(payload)
 
     return GeminiGenerateContentRequest(
@@ -665,6 +687,20 @@ def _usage_to_openai(
     return payload
 
 
+def _inline_data_to_markdown(mime_type: str, data: str) -> str:
+    """把 Gemini inlineData（图片/音频/视频）格式化为 OpenAI 客户端可直接渲染的文本。"""
+    mime = (mime_type or "application/octet-stream").strip()
+    lowered = mime.lower()
+    data_uri = f"data:{mime};base64,{data}"
+    if lowered.startswith("image/"):
+        return f"![image]({data_uri})"
+    if lowered.startswith("audio/"):
+        return f'<audio controls src="{data_uri}"></audio>'
+    if lowered.startswith("video/"):
+        return f'<video controls src="{data_uri}"></video>'
+    return f"[media]({data_uri})"
+
+
 def gemini_response_to_openai(
     resp: GeminiGenerateContentResponse,
     *,
@@ -675,7 +711,7 @@ def gemini_response_to_openai(
     text_chunks: list[str] = []
     reasoning_chunks: list[str] = []
     tool_calls: list[dict[str, Any]] = []
-    images: list[dict[str, Any]] = []
+    media_markdowns: list[str] = []
 
     candidate = resp.candidates[0] if resp.candidates else None
     for part in candidate.content.parts if candidate is not None else []:
@@ -701,14 +737,13 @@ def gemini_response_to_openai(
                     },
                 }
             )
-        if part.inlineData is not None:
-            images.append(
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:{part.inlineData.mimeType};base64,{part.inlineData.data}"
-                    },
-                }
+        if part.inlineData is not None and part.inlineData.data:
+            if getattr(part, "thought", False):
+                continue
+            media_markdowns.append(
+                _inline_data_to_markdown(
+                    part.inlineData.mimeType, part.inlineData.data
+                )
             )
 
     finish_raw = (candidate.finishReason or "STOP") if candidate is not None else "STOP"
@@ -716,7 +751,12 @@ def gemini_response_to_openai(
     if tool_calls and finish_reason == "stop":
         finish_reason = "tool_calls"
 
-    content = "".join(text_chunks)
+    text_body = "".join(text_chunks)
+    if media_markdowns:
+        media_block = "\n\n".join(media_markdowns)
+        content = f"{text_body}\n\n{media_block}" if text_body.strip() else media_block
+    else:
+        content = text_body
     message: dict[str, Any] = {
         "role": "assistant",
         "content": content if content or not tool_calls else None,
@@ -725,8 +765,6 @@ def gemini_response_to_openai(
         message["tool_calls"] = tool_calls
     if reasoning_chunks:
         message["reasoning_content"] = "".join(reasoning_chunks)
-    if images and not content:
-        message["content"] = images
 
     return {
         "id": f"chatcmpl-{resp.responseId or uuid.uuid4().hex}",
@@ -806,6 +844,16 @@ def gemini_sse_event_to_openai_deltas(
                     thought_parts.append(text)
                 else:
                     text_parts.append(text)
+            inline_data = part.get("inlineData")
+            if isinstance(inline_data, dict):
+                raw_data = inline_data.get("data")
+                raw_mime = str(inline_data.get("mimeType") or "application/octet-stream")
+                if isinstance(raw_data, str) and raw_data and not part.get("thought"):
+                    media_md = _inline_data_to_markdown(raw_mime, raw_data)
+                    if text_parts:
+                        text_parts.append("\n\n" + media_md)
+                    else:
+                        text_parts.append(media_md)
             fc = part.get("functionCall")
             if isinstance(fc, dict) and fc.get("name"):
                 args = fc.get("args")
