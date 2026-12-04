@@ -8,7 +8,6 @@ from enum import IntEnum
 
 from .wire_spec import GenerationConfigIndex, JspbArray, PartIndex
 
-
 # Google 官方文档给出的「客户端无法保留真实签名」时的兜底值。
 # 回放历史里的 functionCall 若缺少 thoughtSignature，上游 Gemini 3+ 会直接 400
 # （Function call is missing a thought_signature in functionCall parts）。
@@ -43,6 +42,7 @@ class ThinkingLevel(IntEnum):
     MEDIUM = 2
     HIGH = 3
     MINIMAL = 4
+    EXTRA_HIGH = 5
 
 
 class MediaResolution(IntEnum):

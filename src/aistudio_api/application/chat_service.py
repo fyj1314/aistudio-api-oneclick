@@ -446,6 +446,9 @@ _REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
     "LOW": ThinkingLevel.LOW,
     "MEDIUM": ThinkingLevel.MEDIUM,
     "HIGH": ThinkingLevel.HIGH,
+    "EXTRA_HIGH": ThinkingLevel.EXTRA_HIGH,
+    "EXTRA HIGH": ThinkingLevel.EXTRA_HIGH,
+    "EXTRA-HIGH": ThinkingLevel.EXTRA_HIGH,
 }
 
 

@@ -328,10 +328,36 @@ export interface ModelQuotaAccountDetail {
   cooldown: number
 }
 
+export interface ModelCatalogConfig {
+  disabled_categories: string[]
+  disabled_models: string[]
+  disabled_variants: Record<string, string[]>
+  enabled_thinking_variants: Record<string, Record<string, string[]>>
+}
+
+export interface ModelCategoryInfo {
+  key: string
+  label: string
+  description: string
+  enabled: boolean
+  model_count: number
+  available_count: number
+}
+
+export interface ModelQuotaCatalogState {
+  category_enabled: boolean
+  model_enabled: boolean
+  variants_enabled: Record<string, boolean>
+  thinking_enabled: Record<string, string[]>
+}
+
 export interface ModelQuotaCard {
   id: string
   displayName: string
   chat: boolean
+  category?: string
+  category_label?: string
+  is_4n?: boolean
   status: 'available' | 'low' | 'cooling' | 'locked' | 'unavailable'
   total_quota: number
   used_requests: number
@@ -343,6 +369,7 @@ export interface ModelQuotaCard {
   total_tokens: number
   required_tiers: string[]
   variants: string[]
+  catalog?: ModelQuotaCatalogState
   accounts: ModelQuotaAccountDetail[]
 }
 
@@ -350,6 +377,8 @@ export interface ModelQuotasResponse {
   ok: boolean
   count: number
   quota_reset: QuotaResetInfo
+  categories?: ModelCategoryInfo[]
+  model_catalog?: ModelCatalogConfig
   models: ModelQuotaCard[]
 }
 

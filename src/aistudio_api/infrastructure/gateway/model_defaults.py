@@ -455,6 +455,13 @@ def _default_config() -> dict[str, object]:
                 "include_base": False,
                 "max_entries": 0,
             },
+            # 客户端模型拉取开关：默认全部模型/分类/三变体均允许拉取，强制思考强度默认关闭
+            "model_catalog": {
+                "disabled_categories": [],
+                "disabled_models": [],
+                "disabled_variants": {},
+                "enabled_thinking_variants": {},
+            },
         },
         "tier_quotas": {
             "Free": {
@@ -1227,6 +1234,24 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                         raise ValueError(
                             f"enhancements.fake_stream.{fk} 必须是 0~{limit} 的整数"
                         )
+        mc = enh.get("model_catalog")
+        if mc is not None:
+            if not isinstance(mc, dict):
+                raise ValueError("enhancements.model_catalog 必须是字典结构")
+            for list_key in ("disabled_categories", "disabled_models"):
+                if list_key in mc and mc[list_key] is not None and not isinstance(
+                    mc[list_key], list
+                ):
+                    raise ValueError(
+                        f"enhancements.model_catalog.{list_key} 必须是列表"
+                    )
+            for dict_key in ("disabled_variants", "enabled_thinking_variants"):
+                if dict_key in mc and mc[dict_key] is not None and not isinstance(
+                    mc[dict_key], dict
+                ):
+                    raise ValueError(
+                        f"enhancements.model_catalog.{dict_key} 必须是字典结构"
+                    )
 
 
 def get_configured_presets(
@@ -1479,6 +1504,120 @@ def get_configured_enhancements(
         if section not in merged and isinstance(raw_val, dict):
             merged[section] = raw_val
     return merged
+
+
+def normalize_model_catalog(raw: object) -> dict[str, object]:
+    """规范化客户端模型列表拉取控制配置。"""
+    src = raw if isinstance(raw, dict) else {}
+
+    def _norm_thinking(v: str) -> str:
+        s = str(v or "").strip().lower().replace("_", "-").replace(" ", "-")
+        if s in ("xhigh", "extrahigh"):
+            return "extra-high"
+        return s
+
+    raw_cats = src.get("disabled_categories")
+    disabled_categories = sorted(
+        {
+            str(x).strip().lower()
+            for x in (raw_cats if isinstance(raw_cats, (list, tuple, set)) else ())
+            if str(x).strip()
+        }
+    )
+
+    raw_models = src.get("disabled_models")
+    disabled_models = sorted(
+        {
+            str(x).strip().removeprefix("models/").lower()
+            for x in (raw_models if isinstance(raw_models, (list, tuple, set)) else ())
+            if str(x).strip().removeprefix("models/")
+        }
+    )
+
+    raw_vars = src.get("disabled_variants")
+    disabled_variants: dict[str, list[str]] = {}
+    if isinstance(raw_vars, dict):
+        for mk, mv in raw_vars.items():
+            mid = str(mk).strip().removeprefix("models/").lower()
+            if not mid or not isinstance(mv, (list, tuple, set)):
+                continue
+            cleaned = [
+                v
+                for v in ("流式", "假流式", "抗截断")
+                if v in {str(item).strip() for item in mv}
+            ]
+            if cleaned:
+                disabled_variants[mid] = cleaned
+
+    valid_levels = ("low", "medium", "high", "extra-high")
+    raw_thinking = src.get("enabled_thinking_variants")
+    enabled_thinking_variants: dict[str, dict[str, list[str]]] = {}
+    if isinstance(raw_thinking, dict):
+        for mk, mv in raw_thinking.items():
+            mid = str(mk).strip().removeprefix("models/").lower()
+            if not mid or not isinstance(mv, dict):
+                continue
+            per_var: dict[str, list[str]] = {}
+            for vk in ("流式", "假流式", "抗截断"):
+                lvls = mv.get(vk)
+                if not isinstance(lvls, (list, tuple, set)):
+                    continue
+                norm_set = {_norm_thinking(str(lv)) for lv in lvls}
+                cleaned_lvls = [lv for lv in valid_levels if lv in norm_set]
+                if cleaned_lvls:
+                    per_var[vk] = cleaned_lvls
+            if per_var:
+                enabled_thinking_variants[mid] = per_var
+
+    return {
+        "disabled_categories": disabled_categories,
+        "disabled_models": disabled_models,
+        "disabled_variants": disabled_variants,
+        "enabled_thinking_variants": enabled_thinking_variants,
+    }
+
+
+def get_configured_model_catalog(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """获取客户端模型列表拉取控制配置。"""
+    enh = get_configured_enhancements(config_path=config_path)
+    return normalize_model_catalog(enh.get("model_catalog"))
+
+
+def update_configured_model_catalog(
+    payload: dict[str, object],
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """更新并持久化 enhancements.model_catalog 到 config.yaml，随后热重载配置缓存。"""
+    target = _resolve_config_path(config_path)
+    raw_text = target.read_text(encoding="utf-8") if target.exists() else ""
+    parsed: object = yaml.safe_load(raw_text) if raw_text.strip() else {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    enh = parsed.get("enhancements")
+    enh_dict = dict(enh) if isinstance(enh, dict) else {}
+    current = get_configured_model_catalog(config_path=target)
+    merged = dict(current)
+    for key in (
+        "disabled_categories",
+        "disabled_models",
+        "disabled_variants",
+        "enabled_thinking_variants",
+    ):
+        if key in payload and payload[key] is not None:
+            merged[key] = payload[key]
+    normalized = normalize_model_catalog(merged)
+    enh_dict["model_catalog"] = normalized
+    parsed["enhancements"] = enh_dict
+    validate_config_sections(parsed)
+
+    target.write_text(
+        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    invalidate_config_cache()
+    return normalized
 
 
 def get_configured_paid_model_rules(

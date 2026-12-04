@@ -8,6 +8,7 @@ import type {
   ErrorListResponse,
   ExtensionSyncStatus,
   LiveModelsResponse,
+  ModelCatalogConfig,
   ModelQuotasResponse,
   NetworkInfoResponse,
   PoolAccountRow,
@@ -197,6 +198,15 @@ export const poolApi = {
 
   modelQuotas(chatOnly = true): Promise<ModelQuotasResponse> {
     return request<ModelQuotasResponse>(`/pool/model-quotas?chat_only=${chatOnly ? 'true' : 'false'}`)
+  },
+
+  updateModelCatalog(
+    payload: Partial<ModelCatalogConfig>,
+  ): Promise<{ ok: boolean; model_catalog: ModelCatalogConfig }> {
+    return request<{ ok: boolean; model_catalog: ModelCatalogConfig }>('/pool/model-catalog', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
   },
 
   logs(limit = 200, level?: string): Promise<BackendLogsResponse> {

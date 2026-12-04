@@ -1127,6 +1127,37 @@ async def handle_attempt_exception(
     ) from exc
 
 
+def _downgrade_extra_high_if_unsupported(
+    req: GeminiGenerateContentRequest, exc: Exception
+) -> GeminiGenerateContentRequest | None:
+    """若上游拒绝 EXTRA_HIGH 思考档位，则自动降级到 HIGH 重试一次。"""
+    if not isinstance(exc, RequestError):
+        return None
+    msg = str(exc).lower()
+    if "extra_high" not in msg or "not supported" not in msg:
+        return None
+    gen_cfg = getattr(req, "generationConfig", None)
+    if gen_cfg is None:
+        return None
+    tc = getattr(gen_cfg, "thinkingConfig", None)
+    if isinstance(tc, dict):
+        lvl = str(
+            tc.get("thinkingLevel") or tc.get("thinking_level") or tc.get("level") or ""
+        ).strip().upper()
+        if lvl in ("EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH", "5"):
+            next_tc = dict(tc)
+            next_tc["thinkingLevel"] = "HIGH"
+            next_tc.pop("thinking_level", None)
+            next_tc.pop("level", None)
+            next_cfg = gen_cfg.model_copy(update={"thinkingConfig": next_tc})
+            return req.model_copy(update={"generationConfig": next_cfg})
+    eff = str(getattr(gen_cfg, "reasoningEffort", None) or getattr(req, "reasoningEffort", None) or "").strip().upper()
+    if eff in ("EXTRA_HIGH", "EXTRA HIGH", "EXTRA-HIGH"):
+        next_cfg = gen_cfg.model_copy(update={"reasoningEffort": "HIGH"})
+        return req.model_copy(update={"generationConfig": next_cfg, "reasoningEffort": "HIGH"})
+    return None
+
+
 async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
@@ -1252,6 +1283,15 @@ async def _do_generate_content(
             )
         except Exception as exc:
             last_error = exc
+            downgraded = _downgrade_extra_high_if_unsupported(req, exc)
+            if downgraded is not None:
+                logger.info(
+                    "模型 %s 上游暂不支持 EXTRA_HIGH 思考档位，已自动降级到 HIGH 重试",
+                    model_path,
+                )
+                req = downgraded
+                auth_manager.current_prepared = None
+                continue
             if isinstance(exc, AuthError) and not isinstance(
                 exc,
                 (
@@ -1789,6 +1829,7 @@ def _build_gemini_streaming_response(
         _act_error: str | None = None
         normalized = None
         request_ctx: SessionContext | None = None
+        active_req = req
         stream_start_time = time.perf_counter()
         streamed_text_parts: list[str] = []
         activity_finished = False
@@ -1796,7 +1837,7 @@ def _build_gemini_streaming_response(
             logger.info(
                 "流式请求: model=%s, 轮数=%d",
                 model_path,
-                len(req.contents),
+                len(active_req.contents),
             )
             final_usage: dict[str, object] | None = None
             final_finish_reason: str = "STOP"
@@ -1842,7 +1883,7 @@ def _build_gemini_streaming_response(
                     if isinstance(ensured_ctx, SessionContext)
                     else _request_context_snapshot(client)
                 )
-                normalized = normalize_gemini_request(req, model_path)
+                normalized = normalize_gemini_request(active_req, model_path)
                 request_ctx = effective_ctx
                 try:
                     force_recreate = auth_manager.force_recreate_signer
@@ -1927,6 +1968,15 @@ def _build_gemini_streaming_response(
                     break
                 except Exception as exc:
                     last_stream_error = exc
+                    downgraded = _downgrade_extra_high_if_unsupported(active_req, exc)
+                    if downgraded is not None and not has_yielded_data:
+                        logger.info(
+                            "流式请求模型 %s 上游暂不支持 EXTRA_HIGH 思考档位，已自动降级到 HIGH 重试",
+                            model_path,
+                        )
+                        active_req = downgraded
+                        auth_manager.current_prepared = None
+                        continue
                     if (
                         isinstance(exc, AuthError)
                         and not isinstance(
@@ -1973,7 +2023,7 @@ def _build_gemini_streaming_response(
                 recovered_parts: list[dict[str, object]] = []
                 recovered_text_len = 0
                 try:
-                    recovered_resp = await _do_generate_content(model_path, req, client)
+                    recovered_resp = await _do_generate_content(model_path, active_req, client)
                 except Exception as rec_exc:
                     logger.warning(
                         "流式空响应补偿失败: model=%s, error=%s", model_path, rec_exc

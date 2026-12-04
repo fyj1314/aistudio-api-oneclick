@@ -43,16 +43,11 @@ model_aliases:
     gpt-5: gemini-4-argon
     claude-3-5-sonnet: gemini-3.8-flash
     claude-sonnet-4: gemini-4-argon
-# Cookie 自动续期：定期带 Cookie 访问 Google，把滚动凭据续上，尽量不用重导
 cookie_keepalive:
   enabled: true
-  interval_minutes: 5      # 每 5 分钟续期一次（1-240）
-  refresh_on_expired: true # 账号遇到 401 时先尝试续期再判定失效
-
+  interval_minutes: 5
+  refresh_on_expired: true
 enhancements:
-  # 抗截断：给模型加一个「正文出口」工具（output_text.content），让它把整轮内容
-  # 一次性塞进函数参数，网关再解包成正文——单次请求、不续写。
-  # 只对显式点名的 -抗截断 变体生效，-流式 / -假流式 / 基础名一个字节都不改。
   anti_truncation:
     enabled: true
     tool_name: output_text
@@ -65,6 +60,11 @@ enhancements:
     chat_only: false
     include_base: false
     max_entries: 0
+  model_catalog:
+    disabled_categories: []
+    disabled_models: []
+    disabled_variants: {}
+    enabled_thinking_variants: {}
 paid_model_rules:
   ultra_required:
     contains:

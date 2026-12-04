@@ -7,6 +7,8 @@ import { useToastStore } from '@/stores/toast.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import type {
   ExtensionSyncStatus,
+  ModelCatalogConfig,
+  ModelCategoryInfo,
   ModelQuotaCard,
   PoolOverview,
   QuotaResetUpdate,
@@ -17,12 +19,16 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   ExternalLink,
+  Info,
   KeyRound,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Users,
 } from 'lucide-vue-next'
@@ -34,10 +40,33 @@ const toast = useToastStore()
 const overview = ref<PoolOverview | null>(null)
 const extStatus = ref<ExtensionSyncStatus | null>(null)
 const modelCards = ref<ModelQuotaCard[]>([])
+const categories = ref<ModelCategoryInfo[]>([])
+const modelCatalog = ref<ModelCatalogConfig>({
+  disabled_categories: [],
+  disabled_models: [],
+  disabled_variants: {},
+  enabled_thinking_variants: {},
+})
 const loading = ref(false)
 const chatOnly = ref(false)
 const onlyAvailable = ref(false)
+const selectedCategory = ref<string>('all')
 const searchQuery = ref('')
+const expandedControlModels = ref<Record<string, boolean>>({})
+const savingCatalog = ref(false)
+
+const VARIANT_CHANNELS = [
+  { key: '流式', label: '流式' },
+  { key: '假流式', label: '假流式（非流）' },
+  { key: '抗截断', label: '抗截断' },
+] as const
+
+const THINKING_OPTIONS = [
+  { key: 'low', label: 'low' },
+  { key: 'medium', label: 'medium' },
+  { key: 'high', label: 'high' },
+  { key: 'extra-high', label: 'extra high' },
+] as const
 
 const detailModel = ref<ModelQuotaCard | null>(null)
 const resetModalOpen = ref(false)
@@ -71,6 +100,9 @@ const resetCountdown = computed(() => {
 const filteredModels = computed(() => {
   const kw = searchQuery.value.trim().toLowerCase()
   return modelCards.value.filter((m) => {
+    if (selectedCategory.value !== 'all' && m.category !== selectedCategory.value) {
+      return false
+    }
     if (onlyAvailable.value && (m.status === 'locked' || m.status === 'unavailable' || m.remaining_requests <= 0)) {
       return false
     }
@@ -78,6 +110,10 @@ const filteredModels = computed(() => {
     return m.id.toLowerCase().includes(kw) || m.displayName.toLowerCase().includes(kw)
   })
 })
+
+const selectedCategoryInfo = computed(() =>
+  categories.value.find((c) => c.key === selectedCategory.value) || null,
+)
 
 const totalRemainingAll = computed(() =>
   modelCards.value.reduce((acc, m) => acc + (m.remaining_requests || 0), 0),
@@ -96,11 +132,126 @@ async function loadData() {
       poolApi.extensionStatus().catch(() => null),
     ])
     if (ov) overview.value = ov
-    if (quotas) modelCards.value = quotas.models || []
+    if (quotas) {
+      modelCards.value = quotas.models || []
+      categories.value = quotas.categories || []
+      if (quotas.model_catalog) {
+        modelCatalog.value = quotas.model_catalog
+      }
+    }
     if (ext) extStatus.value = ext
     await accountsStore.fetchAll().catch(() => {})
   } finally {
     loading.value = false
+  }
+}
+
+async function saveCatalogUpdate(next: ModelCatalogConfig, message?: string) {
+  savingCatalog.value = true
+  try {
+    const res = await poolApi.updateModelCatalog(next)
+    modelCatalog.value = res.model_catalog
+    await loadData()
+    if (message) toast.success(message)
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '保存拉取开关失败')
+  } finally {
+    savingCatalog.value = false
+  }
+}
+
+function isCategoryEnabled(categoryKey?: string): boolean {
+  if (!categoryKey) return true
+  return !modelCatalog.value.disabled_categories.includes(categoryKey.toLowerCase())
+}
+
+function isModelPullEnabled(card: ModelQuotaCard): boolean {
+  const lower = card.id.toLowerCase()
+  return !modelCatalog.value.disabled_models.includes(lower)
+}
+
+function isVariantPullEnabled(card: ModelQuotaCard, variant: string): boolean {
+  const lower = card.id.toLowerCase()
+  const list = modelCatalog.value.disabled_variants[lower] || []
+  return !list.includes(variant)
+}
+
+function isThinkingPullEnabled(card: ModelQuotaCard, variant: string, level: string): boolean {
+  const lower = card.id.toLowerCase()
+  const perVar = modelCatalog.value.enabled_thinking_variants[lower] || {}
+  const list = perVar[variant] || []
+  return list.includes(level)
+}
+
+function countEnabledThinkingForModel(card: ModelQuotaCard): number {
+  const lower = card.id.toLowerCase()
+  const perVar = modelCatalog.value.enabled_thinking_variants[lower] || {}
+  return Object.values(perVar).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0)
+}
+
+async function toggleCategoryPull(cat: ModelCategoryInfo) {
+  const key = cat.key.toLowerCase()
+  const set = new Set(modelCatalog.value.disabled_categories)
+  const enabling = set.has(key)
+  if (enabling) set.delete(key)
+  else set.add(key)
+  await saveCatalogUpdate(
+    { ...modelCatalog.value, disabled_categories: Array.from(set) },
+    `${cat.label}：已${enabling ? '开启' : '关闭'}客户端拉取（直接写模型名仍可调用）`,
+  )
+}
+
+async function toggleModelPull(card: ModelQuotaCard) {
+  const key = card.id.toLowerCase()
+  const set = new Set(modelCatalog.value.disabled_models)
+  const enabling = set.has(key)
+  if (enabling) set.delete(key)
+  else set.add(key)
+  await saveCatalogUpdate(
+    { ...modelCatalog.value, disabled_models: Array.from(set) },
+    `${card.id}：已${enabling ? '开启' : '关闭'}客户端拉取（手写模型名仍可调用）`,
+  )
+}
+
+async function toggleVariantPull(card: ModelQuotaCard, variant: string) {
+  const key = card.id.toLowerCase()
+  const nextMap: Record<string, string[]> = { ...modelCatalog.value.disabled_variants }
+  const current = new Set(nextMap[key] || [])
+  const enabling = current.has(variant)
+  if (enabling) current.delete(variant)
+  else current.add(variant)
+  if (current.size > 0) nextMap[key] = Array.from(current)
+  else delete nextMap[key]
+  await saveCatalogUpdate(
+    { ...modelCatalog.value, disabled_variants: nextMap },
+    `${card.id}-${variant}：已${enabling ? '开启' : '关闭'}客户端拉取`,
+  )
+}
+
+async function toggleThinkingPull(card: ModelQuotaCard, variant: string, level: string) {
+  const key = card.id.toLowerCase()
+  const nextRoot: Record<string, Record<string, string[]>> = {
+    ...modelCatalog.value.enabled_thinking_variants,
+  }
+  const perVar: Record<string, string[]> = { ...(nextRoot[key] || {}) }
+  const current = new Set(perVar[variant] || [])
+  const enabling = !current.has(level)
+  if (enabling) current.add(level)
+  else current.delete(level)
+  if (current.size > 0) perVar[variant] = Array.from(current)
+  else delete perVar[variant]
+  if (Object.keys(perVar).length > 0) nextRoot[key] = perVar
+  else delete nextRoot[key]
+  await saveCatalogUpdate(
+    { ...modelCatalog.value, enabled_thinking_variants: nextRoot },
+    `${card.id}-${variant}-${level}：已${enabling ? '加入' : '移出'}客户端拉取列表（手写仍可调用）`,
+  )
+}
+
+function toggleCardExpand(modelId: string) {
+  expandedControlModels.value = {
+    ...expandedControlModels.value,
+    [modelId]: !expandedControlModels.value[modelId],
   }
 }
 
@@ -325,6 +476,111 @@ usePolling(loadData, 15000)
       </div>
     </div>
 
+    <!-- 提示用户可开关客户端模型拉取 -->
+    <div class="rounded-2xl border border-indigo-200 bg-indigo-50 dark:border-indigo-500/40 dark:bg-slate-800/95 px-4 py-3 text-xs text-slate-800 dark:text-slate-100">
+      <div class="flex items-start gap-2.5">
+        <Info class="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+        <div class="space-y-1 leading-relaxed">
+          <div>
+            <b class="text-slate-900 dark:text-white">客户端拉取开关说明：</b>
+            你可以按<b>分类</b>、<b>单个模型</b>、或点开卡片底部的<b>流式 / 假流式（非流）/ 抗截断</b>独立控制客户端自动拉取是否显示；其中 <b>low / medium / high / extra high</b> 强制思考强度变体默认关闭。
+          </div>
+          <div class="text-slate-600 dark:text-slate-300">
+            关闭后<b>只是客户端拉取模型列表里看不到</b>，在客户端手写模型名或变体名（如 <code class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-900 dark:text-indigo-300">gemini-3.8-flash-流式-low</code>、<code class="rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-900 dark:text-indigo-300">gemini-3.8-flash-非流式-high</code>）<b>依旧可以正常调用</b>。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 分类导航与分类整组拉取开关 -->
+    <div v-if="categories.length" class="rounded-2xl border border-slate-200/80 dark:border-slate-700/80 bg-white p-3 shadow-2xs space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+          <SlidersHorizontal class="w-3.5 h-3.5 text-brand-600 dark:text-indigo-400" />
+          <span>模型分类与整类拉取开关</span>
+        </div>
+        <div v-if="selectedCategoryInfo" class="flex items-center gap-2 text-xs">
+          <span class="text-slate-500 dark:text-slate-300 hidden sm:inline">{{ selectedCategoryInfo.description }}</span>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="selectedCategoryInfo.enabled"
+            :disabled="savingCatalog"
+            class="inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer"
+            :class="selectedCategoryInfo.enabled
+              ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300'
+              : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300'"
+            @click="toggleCategoryPull(selectedCategoryInfo)"
+          >
+            <span
+              class="inline-flex items-center w-7 h-4 rounded-full p-0.5 transition-colors shrink-0"
+              :class="selectedCategoryInfo.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'"
+            >
+              <span
+                class="block w-3 h-3 rounded-full bg-white shadow-xs transition-transform"
+                :class="selectedCategoryInfo.enabled ? 'translate-x-3' : 'translate-x-0'"
+              />
+            </span>
+            <span>{{ selectedCategoryInfo.enabled ? '该分类允许拉取' : '该分类已关闭拉取' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class="rounded-xl border px-3 py-1.5 text-xs transition-colors cursor-pointer"
+          :class="selectedCategory === 'all'
+            ? 'border-brand-500 bg-brand-600 text-white font-semibold'
+            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'"
+          @click="selectedCategory = 'all'"
+        >
+          全部分类 ({{ modelCards.length }})
+        </button>
+        <div
+          v-for="cat in categories"
+          :key="cat.key"
+          class="inline-flex items-center rounded-xl border overflow-hidden transition-colors"
+          :class="selectedCategory === cat.key
+            ? 'border-brand-500 bg-brand-50 dark:border-indigo-400 dark:bg-indigo-950/60'
+            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80'"
+        >
+          <button
+            type="button"
+            class="px-2.5 py-1.5 text-xs cursor-pointer transition-colors"
+            :class="[
+              selectedCategory === cat.key
+                ? 'text-brand-800 dark:text-indigo-200 font-semibold'
+                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60',
+              !cat.enabled ? 'line-through opacity-60' : '',
+            ]"
+            @click="selectedCategory = cat.key"
+          >
+            {{ cat.label }} ({{ cat.model_count }})
+          </button>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="cat.enabled"
+            :disabled="savingCatalog"
+            class="px-2 py-1.5 border-l border-slate-200/80 dark:border-slate-700 inline-flex items-center cursor-pointer transition-colors hover:bg-slate-100 dark:hover:bg-slate-700/70"
+            :title="cat.enabled ? `点击关闭「${cat.label}」客户端拉取` : `点击开启「${cat.label}」客户端拉取`"
+            @click.stop="toggleCategoryPull(cat)"
+          >
+            <span
+              class="inline-flex items-center w-6 h-3.5 rounded-full p-0.5 transition-colors"
+              :class="cat.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'"
+            >
+              <span
+                class="block w-2.5 h-2.5 rounded-full bg-white shadow-xs transition-transform"
+                :class="cat.enabled ? 'translate-x-2.5' : 'translate-x-0'"
+              />
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- 筛选工具栏 -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
@@ -388,9 +644,10 @@ usePolling(loadData, 15000)
       <div
         v-for="card in filteredModels"
         :key="card.id"
-        class="group rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs hover:shadow-md hover:border-brand-200 transition-all flex flex-col justify-between gap-3"
+        class="group rounded-2xl border border-slate-200/90 hover:border-brand-200 bg-white p-4 shadow-2xs hover:shadow-md transition-all flex flex-col justify-between gap-3"
+        :class="(!isCategoryEnabled(card.category) || !isModelPullEnabled(card)) ? 'opacity-80 bg-slate-50 dark:bg-slate-900/60' : ''"
       >
-        <!-- 模型名 + 状态徽标 -->
+        <!-- 模型名 + 拉取开关 + 状态徽标 -->
         <div class="flex items-start justify-between gap-2">
           <div class="min-w-0">
             <button
@@ -401,16 +658,44 @@ usePolling(loadData, 15000)
             >
               {{ card.id }}
             </button>
-            <div class="text-[11px] text-slate-400 truncate mt-0.5">
-              {{ card.displayName }}
+            <div class="text-[11px] text-slate-400 truncate mt-0.5 flex items-center gap-1.5">
+              <span class="truncate">{{ card.displayName }}</span>
+              <span v-if="card.category_label" class="shrink-0 rounded bg-slate-100 dark:bg-slate-800 px-1 py-0.5 text-[10px] text-slate-500 dark:text-slate-300">
+                {{ card.category_label }}
+              </span>
             </div>
           </div>
-          <span
-            class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
-            :class="statusPill(card).cls"
-          >
-            {{ statusPill(card).label }}
-          </span>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="isModelPullEnabled(card) && isCategoryEnabled(card.category)"
+              :disabled="savingCatalog"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer"
+              :class="isModelPullEnabled(card) && isCategoryEnabled(card.category)
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300'
+                : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300'"
+              :title="!isCategoryEnabled(card.category) ? '所在分类已关闭拉取（仍可手写调用）' : (isModelPullEnabled(card) ? '点击关闭客户端拉取（仍可手写调用）' : '点击开启客户端拉取')"
+              @click="toggleModelPull(card)"
+            >
+              <span
+                class="inline-flex items-center w-5 h-3 rounded-full p-0.5 transition-colors shrink-0"
+                :class="isModelPullEnabled(card) && isCategoryEnabled(card.category) ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'"
+              >
+                <span
+                  class="block w-2 h-2 rounded-full bg-white shadow-xs transition-transform"
+                  :class="isModelPullEnabled(card) && isCategoryEnabled(card.category) ? 'translate-x-2' : 'translate-x-0'"
+                />
+              </span>
+              <span>{{ !isCategoryEnabled(card.category) ? '类已关' : (isModelPullEnabled(card) ? '拉取开' : '拉取关') }}</span>
+            </button>
+            <span
+              class="rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+              :class="statusPill(card).cls"
+            >
+              {{ statusPill(card).label }}
+            </span>
+          </div>
         </div>
 
         <!-- 核心：上面是进度条，下面是次数 -->
@@ -443,28 +728,139 @@ usePolling(loadData, 15000)
           </div>
         </div>
 
-        <!-- 底部变体快捷复制 & 分账号详情 -->
-        <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-1.5">
-          <div class="flex flex-wrap items-center gap-1">
-            <button
-              v-for="v in card.variants"
-              :key="v"
-              type="button"
-              class="rounded-md bg-slate-50 hover:bg-brand-50 hover:text-brand-700 border border-slate-200/70 px-1.5 py-0.5 text-[10px] font-mono text-slate-600 transition-colors cursor-pointer"
-              :title="`复制 ${v}`"
-              @click="copyText(v, '已复制模型变体')"
-            >
-              {{ v.replace(card.id + '-', '') }}
-            </button>
+        <!-- 底部变体快捷复制 & 展开控制（流式/假流式/抗截断 + low/medium/high/extra high） -->
+        <div class="pt-2 border-t border-slate-100 space-y-2">
+          <div class="flex items-center justify-between gap-1.5">
+            <div class="flex flex-wrap items-center gap-1">
+              <button
+                v-for="v in card.variants"
+                :key="v"
+                type="button"
+                class="rounded-md border px-1.5 py-0.5 text-[10px] font-mono transition-colors cursor-pointer"
+                :class="isVariantPullEnabled(card, v.replace(card.id + '-', '')) && isModelPullEnabled(card) && isCategoryEnabled(card.category)
+                  ? 'bg-slate-50 hover:bg-brand-50 hover:text-brand-700 border-slate-200/70 text-slate-600'
+                  : 'bg-slate-100 border-slate-200 text-slate-400 line-through'"
+                :title="`复制 ${v}`"
+                @click="copyText(v, '已复制模型变体')"
+              >
+                {{ v.replace(card.id + '-', '') }}
+              </button>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                class="inline-flex items-center gap-0.5 text-[11px] font-medium text-slate-600 hover:text-brand-700 cursor-pointer"
+                @click="toggleCardExpand(card.id)"
+              >
+                <span>思考/开关</span>
+                <span
+                  v-if="countEnabledThinkingForModel(card) > 0"
+                  class="rounded-full bg-brand-100 text-brand-700 px-1 text-[9px] font-mono"
+                >
+                  +{{ countEnabledThinkingForModel(card) }}
+                </span>
+                <ChevronUp v-if="expandedControlModels[card.id]" class="w-3 h-3" />
+                <ChevronDown v-else class="w-3 h-3" />
+              </button>
+              <button
+                v-if="card.accounts.length"
+                type="button"
+                class="text-[11px] font-medium text-brand-600 hover:text-brand-700 cursor-pointer"
+                @click="detailModel = card"
+              >
+                明细
+              </button>
+            </div>
           </div>
-          <button
-            v-if="card.accounts.length"
-            type="button"
-            class="text-[11px] font-medium text-brand-600 hover:text-brand-700 shrink-0 cursor-pointer"
-            @click="detailModel = card"
+
+          <!-- 展开面板：流式 / 假流式（非流） / 抗截断 + 各自底下的 low / medium / high / extra high 强制思考强度开关 -->
+          <div
+            v-if="expandedControlModels[card.id]"
+            class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/90 p-2.5 space-y-2 text-[11px]"
           >
-            明细
-          </button>
+            <div class="text-[10px] text-slate-600 dark:text-slate-300">
+              滑动开关控制是否在客户端「拉取模型」显示（关闭后手写变体名仍可直连调用）：
+            </div>
+            <div
+              v-for="ch in VARIANT_CHANNELS"
+              :key="ch.key"
+              class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-2 space-y-2"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  class="font-mono font-semibold text-slate-800 dark:text-slate-100 hover:text-brand-600 dark:hover:text-indigo-300 truncate text-left cursor-pointer"
+                  :title="`复制 ${card.id}-${ch.key}`"
+                  @click="copyText(`${card.id}-${ch.key}`, '已复制模型变体')"
+                >
+                  {{ ch.label }}
+                </button>
+                <button
+                  type="button"
+                  role="switch"
+                  :aria-checked="isVariantPullEnabled(card, ch.key)"
+                  :disabled="savingCatalog"
+                  class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer shrink-0"
+                  :class="isVariantPullEnabled(card, ch.key)
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-600 dark:bg-slate-700/70 dark:text-slate-300'"
+                  @click="toggleVariantPull(card, ch.key)"
+                >
+                  <span
+                    class="inline-flex items-center w-6 h-3.5 rounded-full p-0.5 transition-colors"
+                    :class="isVariantPullEnabled(card, ch.key) ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'"
+                  >
+                    <span
+                      class="block w-2.5 h-2.5 rounded-full bg-white shadow-xs transition-transform"
+                      :class="isVariantPullEnabled(card, ch.key) ? 'translate-x-2.5' : 'translate-x-0'"
+                    />
+                  </span>
+                  <span>{{ isVariantPullEnabled(card, ch.key) ? '开' : '关' }}</span>
+                </button>
+              </div>
+              <div class="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-700/80">
+                <div
+                  v-for="lvl in THINKING_OPTIONS"
+                  :key="lvl.key"
+                  class="flex items-center justify-between gap-1 rounded-md border px-2 py-1 transition-colors"
+                  :class="isThinkingPullEnabled(card, ch.key, lvl.key)
+                    ? 'border-emerald-300 bg-emerald-50/70 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/45 dark:text-emerald-200'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300'"
+                >
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="isThinkingPullEnabled(card, ch.key, lvl.key)"
+                    :disabled="savingCatalog"
+                    class="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                    :title="`开关 ${card.id}-${ch.key}-${lvl.key} 客户端拉取`"
+                    @click="toggleThinkingPull(card, ch.key, lvl.key)"
+                  >
+                    <span
+                      class="inline-flex items-center w-6 h-3.5 rounded-full p-0.5 transition-colors shrink-0"
+                      :class="isThinkingPullEnabled(card, ch.key, lvl.key) ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'"
+                    >
+                      <span
+                        class="block w-2.5 h-2.5 rounded-full bg-white shadow-xs transition-transform"
+                        :class="isThinkingPullEnabled(card, ch.key, lvl.key) ? 'translate-x-2.5' : 'translate-x-0'"
+                      />
+                    </span>
+                    <span class="font-mono text-[10px] truncate" :class="isThinkingPullEnabled(card, ch.key, lvl.key) ? 'font-bold' : ''">
+                      {{ lvl.label }}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    class="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:text-slate-400 dark:hover:text-white cursor-pointer shrink-0"
+                    :title="`复制 ${card.id}-${ch.key}-${lvl.key}`"
+                    @click.stop="copyText(`${card.id}-${ch.key}-${lvl.key}`, '已复制强制思考变体')"
+                  >
+                    <Copy class="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>

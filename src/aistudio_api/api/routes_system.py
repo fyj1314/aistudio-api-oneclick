@@ -1085,11 +1085,36 @@ async def pool_model_quotas(
 ) -> dict[str, object]:
     """汇总号池内所有可用模型（按原名模型聚合）今日的剩余次数 / 总额度进度条数据（供首页直接展示）。"""
     from aistudio_api.application.account_rotator import get_quota_reset_info
-    from aistudio_api.application.enhancements import is_chat_model, split_model_flags
+    from aistudio_api.application.enhancements import (
+        MODEL_CATEGORIES,
+        MODEL_CATEGORY_LABELS,
+        classify_model_category,
+        is_chat_model,
+        split_model_flags,
+    )
     from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_model_catalog,
         resolve_tier_quota_limits,
     )
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    model_catalog = get_configured_model_catalog()
+    raw_dis_cats = model_catalog.get("disabled_categories")
+    disabled_categories = {
+        str(x).strip().lower()
+        for x in (raw_dis_cats if isinstance(raw_dis_cats, list) else ())
+    }
+    raw_dis_models = model_catalog.get("disabled_models")
+    disabled_models = {
+        str(x).strip().lower()
+        for x in (raw_dis_models if isinstance(raw_dis_models, list) else ())
+    }
+    raw_dis_vars = model_catalog.get("disabled_variants")
+    disabled_variants_map = raw_dis_vars if isinstance(raw_dis_vars, dict) else {}
+    raw_thinking_vars = model_catalog.get("enabled_thinking_variants")
+    enabled_thinking_map = (
+        raw_thinking_vars if isinstance(raw_thinking_vars, dict) else {}
+    )
 
     service = runtime_state.account_service
     rotator = runtime_state.rotator
@@ -1216,11 +1241,36 @@ async def pool_model_quotas(
         else:
             status = "available"
 
+        category = classify_model_category(mid)
+        category_label = MODEL_CATEGORY_LABELS.get(category, category)
+        lower_mid = mid.lower()
+        raw_model_dis_vars = disabled_variants_map.get(lower_mid)
+        model_dis_vars = {
+            str(x).strip()
+            for x in (raw_model_dis_vars if isinstance(raw_model_dis_vars, list) else ())
+        }
+        raw_model_thinking = enabled_thinking_map.get(lower_mid)
+        model_thinking = (
+            raw_model_thinking if isinstance(raw_model_thinking, dict) else {}
+        )
+        variants_enabled = {
+            v: (v not in model_dis_vars) for v in ("流式", "假流式", "抗截断")
+        }
+        thinking_enabled = {
+            v: list(model_thinking.get(v) or [])
+            if isinstance(model_thinking.get(v), list)
+            else []
+            for v in ("流式", "假流式", "抗截断")
+        }
+
         cards.append(
             {
                 "id": mid,
                 "displayName": m["displayName"],
                 "chat": bool(m["chat"]),
+                "category": category,
+                "category_label": category_label,
+                "is_4n": "neon" in lower_mid,
                 "status": status,
                 "total_quota": total_quota,
                 "used_requests": used_requests,
@@ -1232,6 +1282,12 @@ async def pool_model_quotas(
                 "total_tokens": total_tokens,
                 "required_tiers": req_tiers,
                 "variants": [f"{mid}-流式", f"{mid}-假流式", f"{mid}-抗截断"],
+                "catalog": {
+                    "category_enabled": category not in disabled_categories,
+                    "model_enabled": lower_mid not in disabled_models,
+                    "variants_enabled": variants_enabled,
+                    "thinking_enabled": thinking_enabled,
+                },
                 "accounts": account_details,
             }
         )
@@ -1246,10 +1302,33 @@ async def pool_model_quotas(
         )
     )
 
+    cat_counts: dict[str, int] = {}
+    cat_avail: dict[str, int] = {}
+    for card in cards:
+        ckey = str(card["category"])
+        cat_counts[ckey] = cat_counts.get(ckey, 0) + 1
+        if card["status"] in ("available", "low"):
+            cat_avail[ckey] = cat_avail.get(ckey, 0) + 1
+
+    categories = [
+        {
+            "key": cat["key"],
+            "label": cat["label"],
+            "description": cat["description"],
+            "enabled": cat["key"] not in disabled_categories,
+            "model_count": cat_counts.get(cat["key"], 0),
+            "available_count": cat_avail.get(cat["key"], 0),
+        }
+        for cat in MODEL_CATEGORIES
+        if cat_counts.get(cat["key"], 0) > 0
+    ]
+
     return {
         "ok": True,
         "count": len(cards),
         "quota_reset": get_quota_reset_info(),
+        "categories": categories,
+        "model_catalog": model_catalog,
         "models": cards,
     }
 
@@ -1295,6 +1374,44 @@ async def get_pool_quota_reset() -> dict[str, object]:
 class EnhancementsUpdateRequest(BaseModel):
     anti_truncation: dict[str, object] | None = None
     fake_stream: dict[str, object] | None = None
+
+
+class ModelCatalogUpdateRequest(BaseModel):
+    disabled_categories: list[str] | None = None
+    disabled_models: list[str] | None = None
+    disabled_variants: dict[str, list[str]] | None = None
+    enabled_thinking_variants: dict[str, dict[str, list[str]]] | None = None
+
+
+@protected_router.put("/pool/model-catalog")
+async def update_pool_model_catalog(
+    req: ModelCatalogUpdateRequest,
+) -> dict[str, object]:
+    """修改客户端模型列表拉取开关配置（按分类/模型/变体/强制思考强度），持久化到 config.yaml 并热重载。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_configured_model_catalog,
+    )
+
+    payload: dict[str, object] = {}
+    if req.disabled_categories is not None:
+        payload["disabled_categories"] = req.disabled_categories
+    if req.disabled_models is not None:
+        payload["disabled_models"] = req.disabled_models
+    if req.disabled_variants is not None:
+        payload["disabled_variants"] = req.disabled_variants
+    if req.enabled_thinking_variants is not None:
+        payload["enabled_thinking_variants"] = req.enabled_thinking_variants
+    try:
+        updated = update_configured_model_catalog(payload)
+    except ValueError as e:
+        raise HTTPException(400, detail=f"配置校验失败: {e}") from e
+    logger.info(
+        "已更新客户端模型拉取控制: disabled_categories=%d, disabled_models=%d, thinking_models=%d",
+        len(updated.get("disabled_categories", [])),  # type: ignore[arg-type]
+        len(updated.get("disabled_models", [])),  # type: ignore[arg-type]
+        len(updated.get("enabled_thinking_variants", {})),  # type: ignore[arg-type]
+    )
+    return {"ok": True, "model_catalog": updated}
 
 
 @protected_router.get("/pool/enhancements")

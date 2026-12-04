@@ -70,12 +70,13 @@ html.dark .bg-gray-50 {
   background-color: #161f32;
 }
 
+html.dark .bg-slate-50\/90,
 html.dark .bg-slate-50\/70,
 html.dark .bg-slate-50\/60,
 html.dark .bg-slate-50\/50,
 html.dark .bg-gray-50\/80,
 html.dark .bg-gray-50\/70 {
-  background-color: rgba(22, 31, 50, 0.78);
+  background-color: rgba(22, 31, 50, 0.85);
 }
 
 html.dark .bg-slate-100,
@@ -95,9 +96,10 @@ html.dark .hover\:bg-slate-100:hover,
 html.dark .hover\:bg-slate-100\/80:hover,
 html.dark .hover\:bg-slate-100\/70:hover,
 html.dark .hover\:bg-gray-100:hover,
+html.dark .hover\:bg-slate-200:hover,
 html.dark .hover\:bg-gray-200\/80:hover,
 html.dark .hover\:bg-slate-200\/70:hover {
-  background-color: rgba(51, 65, 85, 0.55);
+  background-color: rgba(51, 65, 85, 0.75);
 }
 
 /* 文字对比度适配 */
@@ -158,11 +160,14 @@ html.dark .divide-gray-200 > :not(:last-child) {
 
 /* 品牌与状态徽标/提示框的夜间暗底高亮 */
 html.dark .bg-brand-50,
+html.dark .bg-brand-50\/60,
+html.dark .bg-brand-50\/80,
 html.dark .bg-brand-100 {
   background-color: rgba(99, 102, 241, 0.16);
 }
-html.dark .hover\:bg-brand-50:hover {
-  background-color: rgba(99, 102, 241, 0.24);
+html.dark .hover\:bg-brand-50:hover,
+html.dark .hover\:bg-brand-100:hover {
+  background-color: rgba(99, 102, 241, 0.26);
 }
 html.dark .text-brand-600,
 html.dark .text-brand-700,
@@ -170,8 +175,9 @@ html.dark .text-brand-800 {
   color: #a5b4fc;
 }
 html.dark .border-brand-200,
+html.dark .border-brand-200\/80,
 html.dark .border-brand-300 {
-  border-color: rgba(129, 140, 248, 0.32);
+  border-color: rgba(129, 140, 248, 0.34);
 }
 
 html.dark .bg-sky-50,
@@ -190,6 +196,10 @@ html.dark .border-sky-300 {
 html.dark .bg-emerald-50,
 html.dark .bg-emerald-50\/50 {
   background-color: rgba(16, 185, 129, 0.14);
+}
+html.dark .hover\:bg-emerald-50:hover,
+html.dark .hover\:bg-emerald-100:hover {
+  background-color: rgba(16, 185, 129, 0.24);
 }
 html.dark .text-emerald-700,
 html.dark .text-emerald-800 {

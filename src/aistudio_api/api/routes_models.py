@@ -76,16 +76,20 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
 
 
 def _model_list_options(*, full: bool = False) -> dict[str, object]:
-    """模型列表展开参数（默认按 config.yaml enhancements.model_list 读取）。"""
+    """模型列表展开参数（默认按 config.yaml enhancements.model_list 与 model_catalog 读取）。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_enhancements,
+        get_configured_model_catalog,
+    )
+
+    catalog_policy = get_configured_model_catalog()
     if full:
         return {
             "include_base": False,
             "chat_only": False,
             "max_entries": 0,
+            "catalog_policy": catalog_policy,
         }
-    from aistudio_api.infrastructure.gateway.model_defaults import (
-        get_configured_enhancements,
-    )
 
     raw = get_configured_enhancements().get("model_list")
     opts = raw if isinstance(raw, dict) else {}
@@ -97,6 +101,7 @@ def _model_list_options(*, full: bool = False) -> dict[str, object]:
         "include_base": bool(opts.get("include_base", False)),
         "chat_only": bool(opts.get("chat_only", False)),
         "max_entries": max(0, max_entries),
+        "catalog_policy": catalog_policy,
     }
 
 
