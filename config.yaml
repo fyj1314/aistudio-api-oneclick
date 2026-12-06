@@ -56,6 +56,9 @@ enhancements:
     enabled: false
     chunk_chars: 16
     chunk_delay_ms: 0
+  auto_retry:
+    enabled: false
+    max_retries: 0
   model_list:
     chat_only: false
     include_base: false

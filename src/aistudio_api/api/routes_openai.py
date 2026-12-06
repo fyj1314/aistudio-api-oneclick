@@ -158,11 +158,25 @@ async def _sse_json(
 
 EMPTY_FALLBACK_TEXT = (
     "（上游这次没有返回内容：常见于模型侧安全拦截或空候选。"
-    "网关已自动重试；若仍为空请直接重发，或改用 -假流式 变体/其他模型。）"
+    "若开启了自动重试，网关已按设定次数重试；若仍为空请直接重发，或改用 -假流式 变体/其他模型。）"
 )
 
 _EMPTY_RECOVERY_ROUNDS = 2
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 1.0
+
+
+def _effective_empty_recovery_rounds() -> int:
+    """空响应非流式补偿重试轮数：默认关闭自动重试时为 0。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_auto_retry_settings,
+    )
+
+    cfg = get_configured_auto_retry_settings()
+    if not cfg.get("enabled"):
+        return 0
+    raw = cfg.get("max_retries", 0)
+    retries = int(raw) if isinstance(raw, int) and not isinstance(raw, bool) else 0
+    return min(_EMPTY_RECOVERY_ROUNDS, max(0, retries))
 
 
 def _build_stream_response(
@@ -669,10 +683,10 @@ async def chat_completions(
         len(gemini_req.contents),
     )
 
-    # 空响应补偿：上游可能因安全拦截/空候选返回零正文，此时改用非流式再要一遍，
-    # 拿到真实内容就补发给客户端；全部失败才用兜底提示，避免客户端收到空回复。
+    # 空响应补偿：仅在用户开启自动重试时改用非流式再要一遍；默认关闭时不自动重试。
     async def _recover_empty() -> dict[str, Any] | None:
-        for round_index in range(_EMPTY_RECOVERY_ROUNDS):
+        recovery_rounds = _effective_empty_recovery_rounds()
+        for round_index in range(recovery_rounds):
             if await request.is_disconnected():
                 return None
             try:
@@ -683,7 +697,7 @@ async def chat_completions(
                 logger.warning(
                     "空响应补偿重试失败(%d/%d): %s",
                     round_index + 1,
-                    _EMPTY_RECOVERY_ROUNDS,
+                    recovery_rounds,
                     exc,
                 )
                 continue
@@ -700,7 +714,7 @@ async def chat_completions(
                 logger.info(
                     "空响应补偿成功(%d/%d): 字符=%d, tool_calls=%d",
                     round_index + 1,
-                    _EMPTY_RECOVERY_ROUNDS,
+                    recovery_rounds,
                     len(text) if isinstance(text, (str, list)) else 0,
                     len(tool_calls) if isinstance(tool_calls, list) else 0,
                 )

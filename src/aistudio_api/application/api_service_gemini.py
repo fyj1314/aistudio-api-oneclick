@@ -313,6 +313,7 @@ async def generate_complete(
             else ("假流式" if flags.fake_stream else "同步")
         ),
         protocol=activity_log.current_protocol(),
+        thinking=_describe_thinking_level(req, flags=flags),
         stream=False,
         account_id=acc.get("account_id"),
         account_email=acc.get("account_email"),
@@ -745,6 +746,122 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
     return 500, str(exc), "INTERNAL"
 
 
+_WIRE_LEVEL_NAMES: dict[int, str] = {
+    1: "low",
+    2: "medium",
+    3: "high",
+    4: "minimal",
+    5: "extra_high",
+}
+
+
+def _describe_thinking_level(
+    req: GeminiGenerateContentRequest,
+    *,
+    normalized: NormalizedGeminiRequest | None = None,
+    flags: EnhancementFlags | None = None,
+) -> str:
+    """提取本次调用实际生效的思考强度，仅用于实时调用监控展示。"""
+    overrides = (
+        getattr(normalized, "generation_config_overrides", None)
+        if normalized is not None
+        else None
+    )
+    if isinstance(overrides, dict) and "thinking_config" in overrides:
+        wire_tc = overrides.get("thinking_config")
+        if wire_tc is None:
+            return "none"
+        if isinstance(wire_tc, (list, tuple)):
+            level_code = wire_tc[3] if len(wire_tc) > 3 else None
+            if (
+                isinstance(level_code, int)
+                and not isinstance(level_code, bool)
+                and level_code in _WIRE_LEVEL_NAMES
+            ):
+                return _WIRE_LEVEL_NAMES[level_code]
+            budget_val = wire_tc[1] if len(wire_tc) > 1 else None
+            if isinstance(budget_val, int) and not isinstance(budget_val, bool):
+                return "none" if budget_val <= 0 else f"budget:{budget_val}"
+            return "auto"
+
+    if flags is not None and flags.forced_thinking_level:
+        return str(flags.forced_thinking_level).strip().lower()
+
+    gen_cfg = getattr(req, "generationConfig", None)
+    tc = getattr(gen_cfg, "thinkingConfig", None) if gen_cfg is not None else None
+    if isinstance(tc, dict):
+        raw_lvl = tc.get("thinkingLevel", tc.get("thinking_level", tc.get("level")))
+        if isinstance(raw_lvl, int) and not isinstance(raw_lvl, bool):
+            if raw_lvl in _WIRE_LEVEL_NAMES:
+                return _WIRE_LEVEL_NAMES[raw_lvl]
+        elif isinstance(raw_lvl, str) and raw_lvl.strip():
+            norm = raw_lvl.strip().lower().replace("-", "_").replace(" ", "_")
+            if norm == "none":
+                return "low"
+            if norm in ("off", "disable", "disabled", "0"):
+                return "none"
+            if norm in ("xhigh", "extra_high"):
+                return "extra_high"
+            if norm in ("low", "medium", "high", "minimal", "auto"):
+                return norm
+        raw_budget = tc.get(
+            "thinkingBudget", tc.get("thinking_budget", tc.get("budget"))
+        )
+        if raw_budget is not None and not isinstance(raw_budget, bool):
+            try:
+                budget_num = int(str(raw_budget))
+                return "none" if budget_num <= 0 else f"budget:{budget_num}"
+            except (TypeError, ValueError):
+                pass
+        if tc.get("includeThoughts") is False or tc.get("include_thoughts") is False:
+            return "none"
+    elif isinstance(tc, (list, tuple)):
+        level_code = tc[3] if len(tc) > 3 else None
+        if (
+            isinstance(level_code, int)
+            and not isinstance(level_code, bool)
+            and level_code in _WIRE_LEVEL_NAMES
+        ):
+            return _WIRE_LEVEL_NAMES[level_code]
+        budget_val = tc[1] if len(tc) > 1 else None
+        if isinstance(budget_val, int) and not isinstance(budget_val, bool):
+            return "none" if budget_val <= 0 else f"budget:{budget_val}"
+
+    eff = (
+        getattr(gen_cfg, "reasoningEffort", None) if gen_cfg is not None else None
+    ) or getattr(req, "reasoningEffort", None)
+    if isinstance(eff, str) and eff.strip():
+        norm_eff = eff.strip().lower().replace("-", "_").replace(" ", "_")
+        if norm_eff == "none":
+            return "low"
+        if norm_eff in ("off", "disable", "disabled", "0"):
+            return "none"
+        if norm_eff in ("xhigh", "extra_high"):
+            return "extra_high"
+        if norm_eff in ("low", "medium", "high", "minimal", "auto"):
+            return norm_eff
+
+    return "auto"
+
+
+def _effective_ordinary_max_attempts() -> int:
+    """按用户配置的 auto_retry 返回普通失败总尝试上限（默认关闭 = 1 次，不重试）。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_auto_retry_settings,
+    )
+
+    cfg = get_configured_auto_retry_settings()
+    if not cfg.get("enabled"):
+        return 1
+    raw_retries = cfg.get("max_retries", 0)
+    retries = (
+        int(raw_retries)
+        if isinstance(raw_retries, int) and not isinstance(raw_retries, bool)
+        else 0
+    )
+    return 1 + max(0, min(10, retries))
+
+
 async def handle_attempt_exception(
     exc: Exception,
     *,
@@ -1011,10 +1128,13 @@ async def handle_attempt_exception(
             detail={"message": message, "type": "rate_limit_exceeded"},
         ) from exc
 
+    budget_attempts = _effective_ordinary_max_attempts()
+    max_ordinary_retries = max(0, budget_attempts - 1)
+
     if (
         isinstance(exc, RequestError)
         and exc.status == 204
-        and attempt == 0
+        and attempt < max_ordinary_retries
         and not has_yielded_data
     ):
         logger.warning("收到上游 204 空响应，立即重试")
@@ -1025,12 +1145,12 @@ async def handle_attempt_exception(
     if (
         is_transient_rpc_error(exc)
         and not has_yielded_data
-        and attempt < MAX_RETRIES - 1
+        and attempt < max_ordinary_retries
     ):
         logger.warning(
             "上游 404 路由抖动，立即重试 (%d/%d): %s",
             attempt + 1,
-            MAX_RETRIES,
+            budget_attempts,
             clean_upstream_error_message(str(exc)),
         )
         return True
@@ -1042,6 +1162,7 @@ async def handle_attempt_exception(
             same_retries = max(0, int(str(policy.get("same_account_retries", 2))))
         except (TypeError, ValueError):
             same_retries = 2
+        same_retries = min(same_retries, max_ordinary_retries)
         try:
             backoff = max(0.0, float(str(policy.get("retry_backoff_seconds", 0.8))))
         except (TypeError, ValueError):
@@ -1069,11 +1190,11 @@ async def handle_attempt_exception(
         _record_request_rotator_event(
             "network", model=target_model, request_ctx=request_ctx
         )
-        if not has_yielded_data and attempt < MAX_RETRIES - 1:
+        if not has_yielded_data and attempt < max_ordinary_retries:
             logger.warning(
                 "网络类异常连续失败，轮询切换账号 (%d/%d): model=%s, %s",
                 attempt + 1,
-                MAX_RETRIES,
+                budget_attempts,
                 target_model,
                 exc,
             )
@@ -1163,13 +1284,17 @@ async def _do_generate_content(
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
 ) -> GeminiGenerateContentResponse:
+    from aistudio_api.infrastructure.utils import activity_log
+
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
-    total_attempts = MAX_RETRIES + AUTH_403_MAX_RETRIES
+    budget_attempts = _effective_ordinary_max_attempts()
+    total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
     ordinary_attempt = 0
+    failover_attempts = 0
 
     for attempt in range(total_attempts):
-        if ordinary_attempt >= MAX_RETRIES:
+        if ordinary_attempt >= budget_attempts:
             break
         try:
             ensured_ctx = await ensure_active_account(attempt, model=model_path)
@@ -1186,7 +1311,22 @@ async def _do_generate_content(
                 normalized_model=None,
                 request_ctx=_request_context_snapshot(client),
             ):
-                ordinary_attempt += 1
+                if isinstance(
+                    bind_exc,
+                    (
+                        UsageLimitExceeded,
+                        AccountVerificationRequiredError,
+                        AccountRestrictedError,
+                        SessionExpiredError,
+                        StaleSessionError,
+                        AuthError,
+                    ),
+                ):
+                    failover_attempts += 1
+                    if failover_attempts >= MAX_RETRIES:
+                        break
+                else:
+                    ordinary_attempt += 1
                 auth_manager.current_prepared = None
                 auth_manager.pinned_ctx = None
                 continue
@@ -1200,6 +1340,9 @@ async def _do_generate_content(
         request_ctx: SessionContext = effective_ctx
         try:
             normalized = normalize_gemini_request(req, model_path)
+            activity_log.update_current_thinking(
+                _describe_thinking_level(req, normalized=normalized)
+            )
             logger.info(
                 "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
                 normalized.model,
@@ -1290,6 +1433,7 @@ async def _do_generate_content(
                     model_path,
                 )
                 req = downgraded
+                activity_log.update_current_thinking("high")
                 auth_manager.current_prepared = None
                 continue
             if isinstance(exc, AuthError) and not isinstance(
@@ -1313,8 +1457,23 @@ async def _do_generate_content(
                 normalized_model=normalized.model if normalized else None,
                 request_ctx=request_ctx,
             ):
-                # 403 单独计数，普通失败不能借用认证重试预算。
-                ordinary_attempt += 1
+                # 403 与 429/账号故障切换单独计数，不占用普通失败重试预算。
+                if isinstance(
+                    exc,
+                    (
+                        UsageLimitExceeded,
+                        AccountVerificationRequiredError,
+                        AccountRestrictedError,
+                        SessionExpiredError,
+                        StaleSessionError,
+                        AuthError,
+                    ),
+                ):
+                    failover_attempts += 1
+                    if failover_attempts >= MAX_RETRIES:
+                        break
+                else:
+                    ordinary_attempt += 1
                 auth_manager.current_prepared = None
                 auth_manager.pinned_ctx = None
                 continue
@@ -1616,6 +1775,7 @@ def _build_gemini_fake_stream(
                 else "假流式"
             ),
             protocol=activity_log.current_protocol(),
+            thinking=_describe_thinking_level(req, flags=flags),
             stream=True,
             account_id=_fake_acc.get("account_id"),
             account_email=_fake_acc.get("account_email"),
@@ -1819,6 +1979,7 @@ def _build_gemini_streaming_response(
             model=model_path,
             mode=_act_mode,
             protocol=activity_log.current_protocol(),
+            thinking=_describe_thinking_level(req, flags=flags),
             stream=True,
             account_id=_act_acc.get("account_id"),
             account_email=_act_acc.get("account_email"),
@@ -1846,10 +2007,12 @@ def _build_gemini_streaming_response(
             stream_completed = False
             last_stream_error: Exception | None = None
             auth_manager = Auth403RetryManager()
-            total_attempts = MAX_RETRIES + AUTH_403_MAX_RETRIES
+            budget_attempts = _effective_ordinary_max_attempts()
+            total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
             ordinary_attempt = 0
+            failover_attempts = 0
             for stream_attempt in range(total_attempts):
-                if ordinary_attempt >= MAX_RETRIES:
+                if ordinary_attempt >= budget_attempts:
                     break
                 has_yielded_data = False
                 last_stream_error = None
@@ -1873,7 +2036,19 @@ def _build_gemini_streaming_response(
                         normalized_model=None,
                         request_ctx=_request_context_snapshot(client),
                     ):
-                        ordinary_attempt += 1
+                        if isinstance(
+                            bind_exc,
+                            (
+                                UsageLimitExceeded,
+                                AccountVerificationRequiredError,
+                                AccountRestrictedError,
+                            ),
+                        ):
+                            failover_attempts += 1
+                            if failover_attempts >= MAX_RETRIES:
+                                raise
+                        else:
+                            ordinary_attempt += 1
                         auth_manager.current_prepared = None
                         auth_manager.pinned_ctx = None
                         continue
@@ -1884,6 +2059,9 @@ def _build_gemini_streaming_response(
                     else _request_context_snapshot(client)
                 )
                 normalized = normalize_gemini_request(active_req, model_path)
+                activity_log.update_current_thinking(
+                    _describe_thinking_level(active_req, normalized=normalized, flags=flags)
+                )
                 request_ctx = effective_ctx
                 try:
                     force_recreate = auth_manager.force_recreate_signer
@@ -1975,6 +2153,7 @@ def _build_gemini_streaming_response(
                             model_path,
                         )
                         active_req = downgraded
+                        activity_log.update_current_thinking("high")
                         auth_manager.current_prepared = None
                         continue
                     if (
@@ -2007,7 +2186,22 @@ def _build_gemini_streaming_response(
                         request_ctx=request_ctx,
                         has_yielded_data=has_yielded_data,
                     ):
-                        ordinary_attempt += 1
+                        if isinstance(
+                            exc,
+                            (
+                                UsageLimitExceeded,
+                                AccountVerificationRequiredError,
+                                AccountRestrictedError,
+                                SessionExpiredError,
+                                StaleSessionError,
+                                AuthError,
+                            ),
+                        ):
+                            failover_attempts += 1
+                            if failover_attempts >= MAX_RETRIES:
+                                break
+                        else:
+                            ordinary_attempt += 1
                         auth_manager.current_prepared = None
                         auth_manager.pinned_ctx = None
                         continue
@@ -2017,18 +2211,20 @@ def _build_gemini_streaming_response(
                 raise last_stream_error
             target_model = normalized.model if normalized else model_path
 
-            # 上游零正文（安全拦截 / 空候选 / 首包后立刻结束）：先用非流式补一次真实内容，
-            # 补不到就给一句兜底提示，最后统一把 SAFETY 一类 finishReason 收敛成 STOP。
+            # 上游零正文（安全拦截 / 空候选 / 首包后立刻结束）：仅在开启自动重试时用非流式补一次；
+            # 默认关闭时不再自动重试，直接给出兜底提示并收敛成 STOP。
             if not has_yielded_data:
                 recovered_parts: list[dict[str, object]] = []
                 recovered_text_len = 0
-                try:
-                    recovered_resp = await _do_generate_content(model_path, active_req, client)
-                except Exception as rec_exc:
-                    logger.warning(
-                        "流式空响应补偿失败: model=%s, error=%s", model_path, rec_exc
-                    )
-                    recovered_resp = None
+                recovered_resp = None
+                if budget_attempts > 1:
+                    try:
+                        recovered_resp = await _do_generate_content(model_path, active_req, client)
+                    except Exception as rec_exc:
+                        logger.warning(
+                            "流式空响应补偿失败: model=%s, error=%s", model_path, rec_exc
+                        )
+                        recovered_resp = None
                 if recovered_resp is not None:
                     for cand in recovered_resp.candidates or []:
                         if not cand.content or not cand.content.parts:
@@ -2182,8 +2378,10 @@ async def handle_gemini_decisions(
 ) -> GeminiCreateDecisionResponse:
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
-    total_attempts = MAX_RETRIES + AUTH_403_MAX_RETRIES
+    budget_attempts = _effective_ordinary_max_attempts()
+    total_attempts = budget_attempts + AUTH_403_MAX_RETRIES + MAX_RETRIES
     ordinary_attempt = 0
+    failover_attempts = 0
     raw_model = req.model or "gemini-decision-1"
     norm_model = raw_model if raw_model.startswith("models/") else f"models/{raw_model}"
     questions_dict: dict[str, dict[str, object]] = {
@@ -2192,7 +2390,7 @@ async def handle_gemini_decisions(
     }
 
     for attempt in range(total_attempts):
-        if ordinary_attempt >= MAX_RETRIES:
+        if ordinary_attempt >= budget_attempts:
             break
         ensured_ctx = await ensure_active_account(attempt, model=norm_model)
         effective_ctx = auth_manager.pinned_ctx or (
@@ -2311,7 +2509,22 @@ async def handle_gemini_decisions(
                 normalized_model=norm_model,
                 request_ctx=request_ctx,
             ):
-                ordinary_attempt += 1
+                if isinstance(
+                    exc,
+                    (
+                        UsageLimitExceeded,
+                        AccountVerificationRequiredError,
+                        AccountRestrictedError,
+                        SessionExpiredError,
+                        StaleSessionError,
+                        AuthError,
+                    ),
+                ):
+                    failover_attempts += 1
+                    if failover_attempts >= MAX_RETRIES:
+                        break
+                else:
+                    ordinary_attempt += 1
                 auth_manager.current_prepared = None
                 auth_manager.pinned_ctx = None
                 continue
@@ -2360,7 +2573,13 @@ async def handle_gemini_count_tokens(
 
     normalized = normalize_gemini_request(effective_req, model_path)
     last_error: Exception | None = None
-    for attempt in range(MAX_RETRIES):
+    budget_attempts = _effective_ordinary_max_attempts()
+    total_attempts = budget_attempts + MAX_RETRIES
+    ordinary_attempt = 0
+    failover_attempts = 0
+    for attempt in range(total_attempts):
+        if ordinary_attempt >= budget_attempts:
+            break
         ensured_ctx = await ensure_active_account(attempt, model=normalized.model)
         # 在请求进入客户端前绑定实际账号，失败时不读取已切换的全局会话。
         request_ctx = (
@@ -2401,11 +2620,27 @@ async def handle_gemini_count_tokens(
             last_error = exc
             if await handle_attempt_exception(
                 exc,
-                attempt=attempt,
+                attempt=ordinary_attempt,
                 model_path=model_path,
                 normalized_model=normalized.model,
                 request_ctx=request_ctx,
             ):
+                if isinstance(
+                    exc,
+                    (
+                        UsageLimitExceeded,
+                        AccountVerificationRequiredError,
+                        AccountRestrictedError,
+                        SessionExpiredError,
+                        StaleSessionError,
+                        AuthError,
+                    ),
+                ):
+                    failover_attempts += 1
+                    if failover_attempts >= MAX_RETRIES:
+                        break
+                else:
+                    ordinary_attempt += 1
                 continue
             raise
 

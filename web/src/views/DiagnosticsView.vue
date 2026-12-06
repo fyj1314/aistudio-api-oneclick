@@ -143,6 +143,38 @@ function activityStatusOf(entry: ActivityEntry) {
   return { label: '失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
 }
 
+function thinkingBadgeOf(entry: ActivityEntry) {
+  const raw = (entry.thinking || '').trim()
+  if (!raw) return { label: '-', cls: 'bg-slate-100 text-slate-500 border-slate-200' }
+  const norm = raw.toLowerCase()
+  if (norm === 'extra_high' || norm === 'xhigh') {
+    return { label: 'extra high', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
+  }
+  if (norm === 'high') {
+    return { label: 'high', cls: 'bg-brand-50 text-brand-700 border-brand-200' }
+  }
+  if (norm === 'medium') {
+    return { label: 'medium', cls: 'bg-sky-50 text-sky-700 border-sky-200' }
+  }
+  if (norm === 'low') {
+    return { label: 'low', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+  }
+  if (norm === 'minimal') {
+    return { label: 'minimal', cls: 'bg-amber-50 text-amber-700 border-amber-200' }
+  }
+  if (norm === 'none' || norm === 'off' || norm === 'disabled') {
+    return { label: 'none', cls: 'bg-slate-100 text-slate-500 border-slate-200' }
+  }
+  if (norm === 'auto') {
+    return { label: 'auto', cls: 'bg-slate-100 text-slate-600 border-slate-200' }
+  }
+  if (norm.startsWith('budget:')) {
+    const budget = raw.slice('budget:'.length).trim()
+    return { label: budget ? `${budget} tok` : raw, cls: 'bg-sky-50 text-sky-700 border-sky-200' }
+  }
+  return { label: raw, cls: 'bg-slate-100 text-slate-600 border-slate-200' }
+}
+
 function fmtMs(ms: number | null) {
   if (ms === null || ms === undefined) return '-'
   if (ms < 1000) return `${Math.round(ms)} ms`
@@ -377,6 +409,7 @@ usePolling(() => {
               <th class="px-3 py-2 font-medium">时间</th>
               <th class="px-3 py-2 font-medium">模型</th>
               <th class="px-3 py-2 font-medium">协议</th>
+              <th class="px-3 py-2 font-medium">思考强度</th>
               <th class="px-3 py-2 font-medium">结果</th>
               <th class="px-3 py-2 font-medium text-right">上行 Token</th>
               <th class="px-3 py-2 font-medium text-right">下行 Token</th>
@@ -390,6 +423,11 @@ usePolling(() => {
               <td class="px-3 py-2 text-slate-400 whitespace-nowrap">{{ item.time }}</td>
               <td class="px-3 py-2 text-slate-800 max-w-[220px] truncate">{{ (item.model || '-').replace(/^models\//, '') }}</td>
               <td class="px-3 py-2 text-slate-500">{{ item.protocol }} · {{ item.mode }}</td>
+              <td class="px-3 py-2 whitespace-nowrap">
+                <span class="rounded border px-1.5 py-0.5 font-semibold" :class="thinkingBadgeOf(item).cls">
+                  {{ thinkingBadgeOf(item).label }}
+                </span>
+              </td>
               <td class="px-3 py-2">
                 <span class="rounded border px-1.5 py-0.5 font-semibold" :class="activityStatusOf(item).cls">
                   {{ activityStatusOf(item).label }}

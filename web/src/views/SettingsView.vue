@@ -47,9 +47,20 @@ async function loadConfig() {
 async function loadEnhancements() {
   try {
     const res = await poolApi.enhancements()
-    enh.value = res.enhancements
+    const data = res.enhancements
+    if (!data.auto_retry) {
+      data.auto_retry = { enabled: false, max_retries: 0 }
+    }
+    enh.value = data
   } catch {
     // ignore
+  }
+}
+
+function onAutoRetryToggle() {
+  if (!enh.value?.auto_retry) return
+  if (enh.value.auto_retry.enabled && (!enh.value.auto_retry.max_retries || enh.value.auto_retry.max_retries < 1)) {
+    enh.value.auto_retry.max_retries = 2
   }
 }
 
@@ -57,11 +68,21 @@ async function saveEnhancements() {
   if (!enh.value) return
   savingEnh.value = true
   try {
+    const autoRetry = enh.value.auto_retry ?? { enabled: false, max_retries: 0 }
+    const clampedRetries = Math.max(0, Math.min(10, Math.trunc(Number(autoRetry.max_retries) || 0)))
     const res = await poolApi.updateEnhancements({
       anti_truncation: { ...enh.value.anti_truncation },
       fake_stream: { ...enh.value.fake_stream },
+      auto_retry: {
+        enabled: Boolean(autoRetry.enabled),
+        max_retries: autoRetry.enabled ? clampedRetries : 0,
+      },
     })
-    enh.value = res.enhancements
+    const saved = res.enhancements
+    if (!saved.auto_retry) {
+      saved.auto_retry = { enabled: false, max_retries: 0 }
+    }
+    enh.value = saved
     toast.success('网关增强配置已保存并热重载')
   } catch (err) {
     toast.error(err instanceof Error ? err.message : '保存失败')
@@ -140,14 +161,14 @@ onMounted(() => {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <Wand2 class="w-4 h-4 text-brand-600" />
-            <h3 class="text-sm font-semibold text-slate-900">输出增强（抗截断 / 假流式）</h3>
+            <h3 class="text-sm font-semibold text-slate-900">输出增强与重试策略（抗截断 / 假流式 / 自动重试）</h3>
           </div>
           <Button variant="primary" size="sm" :loading="savingEnh" @click="saveEnhancements">
             <Save class="w-3.5 h-3.5" /><span>保存增强配置</span>
           </Button>
         </div>
 
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
           <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2">
             <label class="flex items-center justify-between font-semibold text-slate-800 cursor-pointer">
               <span>抗截断模式（-抗截断）</span>
@@ -182,6 +203,28 @@ onMounted(() => {
                 <span>ms</span>
               </label>
             </div>
+          </div>
+
+          <div v-if="enh.auto_retry" class="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2">
+            <label class="flex items-center justify-between font-semibold text-slate-800 cursor-pointer">
+              <span>失败自动重试（默认关闭）</span>
+              <input v-model="enh.auto_retry.enabled" type="checkbox" class="h-4 w-4 accent-brand-600" @change="onAutoRetryToggle">
+            </label>
+            <p class="text-[11px] text-slate-500">
+              关闭时遇到网络波动、上游 5xx 或空响应直接返回错误，不重复尝试；开启后可自定义最大自动重试次数（多号池 429 切换不受影响）。
+            </p>
+            <label class="flex items-center gap-2 text-slate-600">
+              <span>最大自动重试次数</span>
+              <input
+                v-model.number="enh.auto_retry.max_retries"
+                type="number"
+                min="0"
+                max="10"
+                :disabled="!enh.auto_retry.enabled"
+                class="w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-right font-mono disabled:opacity-50 disabled:bg-slate-100"
+              >
+              <span>次（0~10）</span>
+            </label>
           </div>
         </div>
       </div>

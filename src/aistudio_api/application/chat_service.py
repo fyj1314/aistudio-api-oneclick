@@ -481,7 +481,9 @@ def _parse_thinking_level(
     label = str(raw_level).strip().upper()
     if not label:
         return None
-    if label in ("NONE", "OFF", "DISABLE", "DISABLED", "0"):
+    if label == "NONE":
+        return ThinkingLevel.LOW
+    if label in ("OFF", "DISABLE", "DISABLED", "0"):
         if is_gemini4_model(model):
             raise ValueError(
                 f"Thinking cannot be disabled ({raw_level!r}) on gemini-4 models"
@@ -503,7 +505,6 @@ def _thinking_config_explicitly_disables(value: object) -> bool:
         "thinkingLevel", value.get("thinking_level", value.get("level"))
     )
     if isinstance(raw_level, str) and raw_level.strip().upper() in (
-        "NONE",
         "OFF",
         "DISABLE",
         "DISABLED",
@@ -545,7 +546,6 @@ def _normalize_gemini_thinking_config(
     gemini4 = is_gemini4_model(model)
 
     if isinstance(raw_level, str) and raw_level.strip().upper() in (
-        "NONE",
         "OFF",
         "DISABLE",
         "DISABLED",

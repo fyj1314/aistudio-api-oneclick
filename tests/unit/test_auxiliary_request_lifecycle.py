@@ -71,6 +71,9 @@ def ready_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     monkeypatch.setattr(gemini.runtime_state, "record", MagicMock())
     monkeypatch.setattr(gemini.runtime_state, "account_service", None)
     monkeypatch.setattr(gemini.runtime_state, "rotator", None)
+    monkeypatch.setattr(
+        gemini, "_effective_ordinary_max_attempts", lambda: gemini.MAX_RETRIES
+    )
     client = MagicMock(spec=AIStudioClient)
     client.session = MagicMock(spec=GatewaySession)
     client.session.active_context = SessionContext(cookies={"SID": "synthetic_sid"})

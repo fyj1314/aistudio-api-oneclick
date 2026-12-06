@@ -226,7 +226,6 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
         {"includeThoughts": True},
         {"includeThoughts": False},
         {"thinkingBudget": 0},
-        {"thinkingLevel": "NONE"},
     ):
         req_tc = GeminiGenerateContentRequest.model_validate(
             {
@@ -236,6 +235,16 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
         )
         norm_tc = normalize_gemini_request(req_tc, "models/gemini-3.8-flash")
         assert norm_tc.generation_config_overrides is None
+
+    # 2b. thinkingLevel="NONE" -> auto mapped to LOW ([1, None, None, 1])
+    req_none = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "NONE"}},
+        }
+    )
+    norm_none = normalize_gemini_request(req_none, "models/gemini-3.8-flash")
+    assert norm_none.generation_config_overrides == {"thinking_config": [1, None, None, 1]}
 
     # 3. Positive thinkingBudget -> [1, budget]
     req_budget = GeminiGenerateContentRequest.model_validate(
@@ -918,7 +927,6 @@ def test_normalize_gemini_request_enforces_gemini4_thinking_rules():
     for bad_tc in (
         {"thinkingLevel": "MINIMAL"},
         {"thinkingLevel": 4},
-        {"thinkingLevel": "NONE"},
         {"includeThoughts": False},
         {"thinkingBudget": 0},
         {"thinkingBudget": -1},
@@ -932,6 +940,16 @@ def test_normalize_gemini_request_enforces_gemini4_thinking_rules():
         )
         with pytest.raises(ValueError, match="gemini-4"):
             normalize_gemini_request(req, "gemini-4-hydrogen")
+
+    # none 自动改为 low
+    req_none = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "NONE"}},
+        }
+    )
+    norm_none = normalize_gemini_request(req_none, "gemini-4-hydrogen")
+    assert norm_none.generation_config_overrides == {"thinking_config": [1, None, None, 1]}
 
 
 def test_normalize_gemini_request_include_thoughts_with_reasoning_effort():
@@ -973,6 +991,8 @@ def test_openai_compat_extracts_all_thinking_strength_formats():
             "gemini-4-hydrogen",
             [1, None, None, 1],
         ),
+        ({"reasoning_effort": "none"}, "gemini-4-hydrogen", [1, None, None, 1]),
+        ({"reasoning_effort": "none"}, "gemini-3.8-flash", [1, None, None, 1]),
         ({"reasoning_effort": "auto"}, "gemini-4-hydrogen", None),
     ]
     for extra, model_id, expected_wire in cases:

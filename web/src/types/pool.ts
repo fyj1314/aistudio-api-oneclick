@@ -90,9 +90,15 @@ export interface FakeStreamConfig {
   chunk_delay_ms: number
 }
 
+export interface AutoRetryConfig {
+  enabled: boolean
+  max_retries: number
+}
+
 export interface EnhancementsConfig {
   anti_truncation: AntiTruncationConfig
   fake_stream: FakeStreamConfig
+  auto_retry?: AutoRetryConfig
 }
 
 export interface ModelAliasesConfig {
@@ -214,6 +220,7 @@ export interface ActivityEntry {
   protocol: string
   model: string | null
   mode: string
+  thinking?: string | null
   stream: boolean
   status: 'active' | 'ok' | 'error' | 'aborted'
   http_status: number | null

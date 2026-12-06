@@ -27,6 +27,9 @@ _by_id: dict[str, dict[str, Any]] = {}
 _lock = threading.Lock()
 _active_count = 0
 _protocol: ContextVar[str] = ContextVar("aistudio_protocol", default="gemini")
+_current_entry_id: ContextVar[str | None] = ContextVar(
+    "aistudio_activity_entry_id", default=None
+)
 
 
 def set_protocol(protocol: str) -> None:
@@ -44,6 +47,7 @@ def begin(
     mode: str | None = None,
     stream: bool = False,
     protocol: str | None = None,
+    thinking: str | None = None,
     account_id: str | None = None,
     account_email: str | None = None,
     auth_user: str | None = None,
@@ -59,6 +63,7 @@ def begin(
         "protocol": (protocol or current_protocol() or "gemini"),
         "model": model,
         "mode": mode or ("stream" if stream else "sync"),
+        "thinking": thinking,
         "stream": bool(stream),
         "account_id": account_id,
         "account_email": account_email,
@@ -79,7 +84,23 @@ def begin(
         while len(_by_id) > _CAPACITY * 2:
             oldest = next(iter(_by_id))
             _by_id.pop(oldest, None)
+    _current_entry_id.set(entry_id)
     return entry_id
+
+
+def set_thinking(entry_id: str | None, thinking: str | None) -> None:
+    """更新指定调用记录的思考强度。"""
+    if not entry_id or not thinking:
+        return
+    with _lock:
+        entry = _by_id.get(entry_id)
+        if entry is not None:
+            entry["thinking"] = thinking
+
+
+def update_current_thinking(thinking: str | None) -> None:
+    """更新当前请求上下文关联调用记录的思考强度（例如降级或归一化之后）。"""
+    set_thinking(_current_entry_id.get(), thinking)
 
 
 def finish(
@@ -92,6 +113,7 @@ def finish(
     total_tokens: int | None = None,
     error: str | None = None,
     model: str | None = None,
+    thinking: str | None = None,
     account_id: str | None = None,
     account_email: str | None = None,
     auth_user: str | None = None,
@@ -100,6 +122,8 @@ def finish(
     global _active_count
     if not entry_id:
         return
+    if _current_entry_id.get() == entry_id:
+        _current_entry_id.set(None)
     with _lock:
         entry = _by_id.get(entry_id)
         if entry is None or entry["status"] != "active":
@@ -122,6 +146,8 @@ def finish(
             entry["error"] = str(error)[:500]
         if model:
             entry["model"] = model
+        if thinking is not None:
+            entry["thinking"] = thinking
         if account_id:
             entry["account_id"] = account_id
         if account_email:

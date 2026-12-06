@@ -77,3 +77,35 @@ def test_finish_is_idempotent_and_clear_works():
     assert activity_log.clear() >= 1
     assert activity_log.snapshot()["items"] == []
     assert activity_log.active_count() == 0
+
+
+def test_thinking_recorded_and_updated():
+    entry_id = activity_log.begin(model="models/gemini-4-argon", thinking="auto")
+    assert activity_log.snapshot()["items"][0]["thinking"] == "auto"
+
+    activity_log.update_current_thinking("extra_high")
+    assert activity_log.snapshot()["items"][0]["thinking"] == "extra_high"
+
+    activity_log.update_current_thinking("high")
+    activity_log.finish(entry_id, status="ok")
+    assert activity_log.snapshot()["items"][0]["thinking"] == "high"
+
+
+def test_auto_retry_config_defaults_disabled_and_validates(tmp_path):
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_auto_retry_settings,
+        get_configured_enhancements,
+        validate_config_sections,
+    )
+
+    defaults = get_configured_enhancements(config_path=tmp_path / "missing.yaml")
+    assert defaults["auto_retry"] == {"enabled": False, "max_retries": 0}
+    assert get_configured_auto_retry_settings() == {"enabled": False, "max_retries": 0}
+
+    validate_config_sections({"enhancements": {"auto_retry": {"enabled": True, "max_retries": 3}}})
+    try:
+        validate_config_sections({"enhancements": {"auto_retry": {"enabled": True, "max_retries": 99}}})
+    except ValueError as exc:
+        assert "auto_retry" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for invalid max_retries")

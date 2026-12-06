@@ -449,6 +449,11 @@ def _default_config() -> dict[str, object]:
                 "chunk_chars": 24,
                 "chunk_delay_ms": 0,
             },
+            # 失败自动重试：默认关闭，开启后按 max_retries 重试普通网络/上游瞬时故障
+            "auto_retry": {
+                "enabled": False,
+                "max_retries": 0,
+            },
             # 模型列表：默认放开全部模型与基础原名，不做 60 条截断。
             "model_list": {
                 "chat_only": False,
@@ -1234,6 +1239,18 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                         raise ValueError(
                             f"enhancements.fake_stream.{fk} 必须是 0~{limit} 的整数"
                         )
+        ar = enh.get("auto_retry")
+        if ar is not None:
+            if not isinstance(ar, dict):
+                raise ValueError("enhancements.auto_retry 必须是字典结构")
+            if "enabled" in ar and not isinstance(ar["enabled"], bool):
+                raise ValueError("enhancements.auto_retry.enabled 必须是布尔值")
+            if "max_retries" in ar:
+                mr = ar["max_retries"]
+                if not isinstance(mr, int) or isinstance(mr, bool) or mr < 0 or mr > 10:
+                    raise ValueError(
+                        "enhancements.auto_retry.max_retries 必须是 0~10 的整数"
+                    )
         mc = enh.get("model_catalog")
         if mc is not None:
             if not isinstance(mc, dict):
@@ -1504,6 +1521,25 @@ def get_configured_enhancements(
         if section not in merged and isinstance(raw_val, dict):
             merged[section] = raw_val
     return merged
+
+
+def get_configured_auto_retry_settings() -> dict[str, int | bool]:
+    """读取自动重试配置；默认关闭（0 次重试）。"""
+    enh = get_configured_enhancements()
+    raw = enh.get("auto_retry")
+    cfg = raw if isinstance(raw, dict) else {}
+    enabled = bool(cfg.get("enabled", False))
+    raw_retries = cfg.get("max_retries", 0)
+    try:
+        max_retries = (
+            int(str(raw_retries))
+            if raw_retries is not None and not isinstance(raw_retries, bool)
+            else 0
+        )
+    except (TypeError, ValueError):
+        max_retries = 0
+    max_retries = max(0, min(10, max_retries))
+    return {"enabled": enabled, "max_retries": max_retries}
 
 
 def normalize_model_catalog(raw: object) -> dict[str, object]:

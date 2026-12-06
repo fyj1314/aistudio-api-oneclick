@@ -48,6 +48,9 @@ def request_runtime(monkeypatch):
     monkeypatch.setattr(gemini.runtime_state, "account_service", None)
     monkeypatch.setattr(gemini.runtime_state, "rotator", None)
     monkeypatch.setattr(gemini.runtime_state, "record", record)
+    monkeypatch.setattr(
+        gemini, "_effective_ordinary_max_attempts", lambda: gemini.MAX_RETRIES
+    )
     req = GeminiGenerateContentRequest.model_validate(
         {"contents": [{"role": "user", "parts": [{"text": "虚构输入"}]}]}
     )
@@ -459,3 +462,43 @@ async def test_emitted_signature_prevents_transport_replay(request_runtime):
     assert payloads[-1]["error"]["code"] == 502
     assert request_runtime.client.stream_generate_content.call_count == 1
     request_runtime.switch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_retry_default_off_stops_at_single_attempt_and_respects_user_count(
+    request_runtime, monkeypatch
+):
+    from aistudio_api.infrastructure.gateway import model_defaults
+
+    monkeypatch.undo()
+    monkeypatch.setattr(gemini, "ensure_active_account", AsyncMock())
+    monkeypatch.setattr(gemini, "try_switch_account", request_runtime.switch)
+    monkeypatch.setattr(gemini, "record_rotator_event", request_runtime.events)
+    monkeypatch.setattr(gemini.runtime_state, "account_service", None)
+    monkeypatch.setattr(gemini.runtime_state, "rotator", None)
+    monkeypatch.setattr(gemini.runtime_state, "record", request_runtime.record)
+
+    # 默认关闭自动重试（0 次重试 -> 共尝试 1 次）
+    monkeypatch.setattr(
+        model_defaults,
+        "get_configured_auto_retry_settings",
+        lambda: {"enabled": False, "max_retries": 0},
+    )
+    _set_outcomes(request_runtime.client, [TransportError("synthetic ReadTimeout")])
+    err_default = await _error(request_runtime, stream=False)
+    assert err_default["code"] == 502
+    assert request_runtime.client.generate_content.await_count == 1
+    assert request_runtime.switch.await_count == 0
+
+    # 用户显式开启并设为 2 次重试 -> 共尝试 3 次
+    request_runtime.client.generate_content.reset_mock()
+    request_runtime.switch.reset_mock()
+    monkeypatch.setattr(
+        model_defaults,
+        "get_configured_auto_retry_settings",
+        lambda: {"enabled": True, "max_retries": 2},
+    )
+    _set_outcomes(request_runtime.client, [TransportError("synthetic ReadTimeout")])
+    err_enabled = await _error(request_runtime, stream=False)
+    assert err_enabled["code"] == 502
+    assert request_runtime.client.generate_content.await_count == 3

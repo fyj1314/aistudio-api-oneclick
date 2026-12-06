@@ -319,6 +319,8 @@ def _normalize_openai_effort(raw: Any) -> str | None:
     label = raw.strip().lower()
     if not label or label in ("auto", "dynamic", "default"):
         return None
+    if label == "none":
+        return "low"
     if label in ("xhigh", "max", "very_high", "very-high"):
         return "high"
     return label

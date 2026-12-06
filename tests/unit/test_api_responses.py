@@ -191,12 +191,15 @@ def test_clean_upstream_error_message():
 
 
 @pytest.mark.asyncio
-async def test_handle_attempt_exception_retries_ambiguous_rpc_404_in_place():
+async def test_handle_attempt_exception_retries_ambiguous_rpc_404_in_place(monkeypatch):
     from fastapi import HTTPException
 
+    from aistudio_api.application import api_service_gemini as gemini
     from aistudio_api.application.api_service_gemini import handle_attempt_exception
 
-    # 1. Ambiguous RPC 404 error should be retried in-place without raising
+    monkeypatch.setattr(gemini, "_effective_ordinary_max_attempts", lambda: 2)
+
+    # 1. Ambiguous RPC 404 error should be retried in-place without raising when auto_retry is enabled
     ambiguous_err = RequestError(
         404,
         "Ambiguous request for service '' and method '/GenerativeService.StreamGenerateContent'. Please use fully qualified (unique) service and method names to call this method.",
@@ -274,17 +277,22 @@ async def test_build_gemini_streaming_response_passes_requested_model(
 
 
 @pytest.mark.asyncio
-async def test_streaming_metadata_event_does_not_block_failover(ready_stream_client):
+async def test_streaming_metadata_event_does_not_block_failover(
+    ready_stream_client, monkeypatch
+):
     """验证在仅接收到 thought_signature 等内部元数据事件时发生异常，不会误判为已发送数据而阻断重试。"""
     from aistudio_api.api.schemas import (
         GeminiContent,
         GeminiGenerateContentRequest,
         GeminiPart,
     )
+    from aistudio_api.application import api_service_gemini as gemini
     from aistudio_api.application.api_service_gemini import (
         _build_gemini_streaming_response,
     )
     from aistudio_api.domain.errors import RequestError
+
+    monkeypatch.setattr(gemini, "_effective_ordinary_max_attempts", lambda: 2)
 
     attempt_count = 0
 

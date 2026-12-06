@@ -336,6 +336,7 @@ async def test_openai_chat_completions_rejects_decision_and_embedding_models(
 async def test_gemini_streaming_recovery_preserves_inline_image(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(gemini, "_effective_ordinary_max_attempts", lambda: 2)
     mock_client = _mock_stream_client(monkeypatch)
 
     async def fake_stream_generate_content(*args, **kwargs):

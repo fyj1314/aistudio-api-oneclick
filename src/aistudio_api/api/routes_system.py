@@ -1374,6 +1374,7 @@ async def get_pool_quota_reset() -> dict[str, object]:
 class EnhancementsUpdateRequest(BaseModel):
     anti_truncation: dict[str, object] | None = None
     fake_stream: dict[str, object] | None = None
+    auto_retry: dict[str, object] | None = None
 
 
 class ModelCatalogUpdateRequest(BaseModel):
@@ -1457,6 +1458,11 @@ async def update_pool_enhancements(
         fs_dict = dict(fs) if isinstance(fs, dict) else {}
         fs_dict.update(req.fake_stream)
         enh["fake_stream"] = fs_dict
+    if req.auto_retry is not None:
+        ar = enh.get("auto_retry")
+        ar_dict = dict(ar) if isinstance(ar, dict) else {}
+        ar_dict.update(req.auto_retry)
+        enh["auto_retry"] = ar_dict
     parsed["enhancements"] = enh
     try:
         validate_config_sections(parsed)
@@ -1469,10 +1475,13 @@ async def update_pool_enhancements(
     invalidate_config_cache()
     at_cfg = enh.get("anti_truncation")
     fs_cfg = enh.get("fake_stream")
+    ar_cfg = enh.get("auto_retry")
     logger.info(
-        "已更新增强配置: anti_truncation=%s, fake_stream=%s",
+        "已更新增强配置: anti_truncation=%s, fake_stream=%s, auto_retry=%s(%s)",
         at_cfg.get("enabled") if isinstance(at_cfg, dict) else "?",
         fs_cfg.get("enabled") if isinstance(fs_cfg, dict) else "?",
+        ar_cfg.get("enabled") if isinstance(ar_cfg, dict) else "?",
+        ar_cfg.get("max_retries") if isinstance(ar_cfg, dict) else "?",
     )
     return {"ok": True, "enhancements": enh}
 
