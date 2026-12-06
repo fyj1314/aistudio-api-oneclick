@@ -24,6 +24,34 @@ public_router = APIRouter()
 router = public_router
 
 
+def _resolve_model_limits(model_data: Mapping[str, object], clean_id: str) -> tuple[int, int]:
+    from aistudio_api.application.enhancements import is_image_model_name
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        resolve_model_token_limits,
+    )
+
+    default_in, default_out = resolve_model_token_limits(clean_id)
+    raw_in = model_data.get("inputTokenLimit")
+    raw_out = model_data.get("outputTokenLimit")
+    input_tokens = (
+        int(raw_in)
+        if isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and int(raw_in) > 0
+        else default_in
+    )
+    if (
+        is_image_model_name(clean_id)
+        and "nano-banana-2.1" not in clean_id.lower()
+        and input_tokens > default_in
+    ):
+        input_tokens = default_in
+    output_tokens = (
+        int(raw_out)
+        if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and int(raw_out) > 0
+        else default_out
+    )
+    return input_tokens, output_tokens
+
+
 def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
     raw_id = str(model_data.get("id") or model_data.get("name") or "")
     clean_id = raw_id.removeprefix("models/")
@@ -31,8 +59,7 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
     version = str(model_data.get("version") or "001")
     display_name = str(model_data.get("displayName") or clean_id)
     description = str(model_data.get("description") or f"Google {display_name} model")
-    input_tokens = int(str(model_data.get("inputTokenLimit") or 1048576))
-    output_tokens = int(str(model_data.get("outputTokenLimit") or 8192))
+    input_tokens, output_tokens = _resolve_model_limits(model_data, clean_id)
     raw_methods = model_data.get("supportedGenerationMethods")
     methods = (
         [str(x) for x in raw_methods]
@@ -158,16 +185,22 @@ async def list_models_compat(
         if item.get("id")
     ]
     current = int(time.time())
-    openai_entries = [
-        {
-            "id": str(item["id"]).removeprefix("models/"),
-            "object": "model",
-            "created": current,
-            "owned_by": "google-aistudio",
-        }
-        for item in expanded
-        if item.get("id")
-    ]
+    openai_entries = []
+    for item in expanded:
+        raw_item_id = str(item.get("id") or "").removeprefix("models/")
+        if not raw_item_id:
+            continue
+        in_lim, out_lim = _resolve_model_limits(item, raw_item_id)
+        openai_entries.append(
+            {
+                "id": raw_item_id,
+                "object": "model",
+                "created": current,
+                "owned_by": "google-aistudio",
+                "context_length": in_lim,
+                "max_output_tokens": out_lim,
+            }
+        )
     logger.debug("返回兼容模型列表: count=%d", len(openai_entries))
     return {"object": "list", "data": openai_entries, "models": gemini}
 
@@ -188,14 +221,19 @@ async def get_model_compat(
 
         raise HTTPException(status_code=404, detail=f"模型不存在: {clean}")
     gemini_model = _to_gemini_model(info).model_dump(mode="json", exclude_none=True)
+    in_lim, out_lim = _resolve_model_limits(info, clean)
     return {
         "id": clean,
         "object": "model",
         "created": int(time.time()),
         "owned_by": "google-aistudio",
+        "context_length": in_lim,
+        "max_output_tokens": out_lim,
         "name": gemini_model.get("name"),
         "displayName": gemini_model.get("displayName"),
         "description": gemini_model.get("description"),
+        "inputTokenLimit": gemini_model.get("inputTokenLimit"),
+        "outputTokenLimit": gemini_model.get("outputTokenLimit"),
     }
 
 

@@ -910,19 +910,41 @@ async def images_generations(
     if not isinstance(prompt, str) or not prompt.strip():
         return _error_response(400, "prompt 不能为空", request=request)
     requested_model = str(payload.get("model") or DEFAULT_IMAGE_MODEL)
-    lower_req_model = requested_model.lower()
+    flags = resolve_flags(model_id=requested_model, payload=payload)
+    base_hint = flags.model_hint or requested_model
+    lower_req_model = base_hint.lower()
     if (
         "image" not in lower_req_model
         and "imagen" not in lower_req_model
         and "nano-banana" not in lower_req_model
     ):
-        requested_model = DEFAULT_IMAGE_MODEL
-    model_id = resolve_model_id(requested_model)
+        base_hint = DEFAULT_IMAGE_MODEL
+    model_id = resolve_model_id(base_hint)
+
+    from aistudio_api.application.enhancements import (
+        apply_flags_to_request,
+        normalize_image_aspect_ratio,
+        normalize_image_size,
+    )
+
+    img_cfg: dict[str, Any] = {}
+    raw_ratio = payload.get("aspect_ratio") or payload.get("aspectRatio")
+    raw_size = payload.get("image_size") or payload.get("imageSize")
+    norm_ratio = normalize_image_aspect_ratio(raw_ratio)
+    norm_size = normalize_image_size(raw_size)
+    if norm_ratio is not None:
+        img_cfg["aspectRatio"] = norm_ratio
+    if norm_size is not None:
+        img_cfg["imageSize"] = norm_size
 
     gemini_req = GeminiGenerateContentRequest(
         contents=[GeminiContent(role="user", parts=[GeminiPart(text=prompt)])],
-        generationConfig=GeminiGenerationConfig(responseModalities=["TEXT", "IMAGE"]),
+        generationConfig=GeminiGenerationConfig(
+            responseModalities=["TEXT", "IMAGE"],
+            imageConfig=img_cfg or None,
+        ),
     )
+    gemini_req = apply_flags_to_request(gemini_req, flags, model_id=model_id)  # type: ignore[assignment]
     try:
         resp = await _do_generate_content(model_id, gemini_req, client)
     except Exception as exc:
@@ -985,6 +1007,8 @@ async def list_models(
         prefix_models=False,
         **_model_list_options(full=full),  # type: ignore[arg-type]
     )
+    from aistudio_api.api.routes_models import _resolve_model_limits
+
     created = int(time.time())
     data = []
     for item in expanded:
@@ -992,12 +1016,15 @@ async def list_models(
         clean_id = raw_id.removeprefix("models/")
         if not clean_id:
             continue
+        in_lim, out_lim = _resolve_model_limits(item, clean_id)
         data.append(
             {
                 "id": clean_id,
                 "object": "model",
                 "created": created,
                 "owned_by": "google-aistudio",
+                "context_length": in_lim,
+                "max_output_tokens": out_lim,
             }
         )
     return {"object": "list", "data": data}
@@ -1017,9 +1044,14 @@ async def get_model(
     info = await model_discovery.get_model_by_id(clean, session=session)
     if info is None:
         return _error_response(404, f"模型不存在: {clean}", "not_found_error", request=request)
+    from aistudio_api.api.routes_models import _resolve_model_limits
+
+    in_lim, out_lim = _resolve_model_limits(info, clean)
     return {
         "id": clean,
         "object": "model",
         "created": int(time.time()),
         "owned_by": "google-aistudio",
+        "context_length": in_lim,
+        "max_output_tokens": out_lim,
     }

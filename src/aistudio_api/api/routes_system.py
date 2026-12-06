@@ -876,7 +876,10 @@ async def pool_models_live(
     - ``probe=true``：对每个模型再发一次 ``countTokens`` 探活（慢，但能确认真的可调用）。
     返回的每个模型都附带 ``-流式`` / ``-假流式`` / ``-抗截断`` 三个可用名字。
     """
-    from aistudio_api.application.enhancements import is_chat_model
+    from aistudio_api.application.enhancements import (
+        is_chat_model,
+        supported_channels_for_model,
+    )
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     client = getattr(runtime_state, "client", None)
@@ -906,25 +909,41 @@ async def pool_models_live(
         if failed:
             warnings.append(f"{len(failed)} 个模型探活失败（可能是该账号不可用/额度不足）")
 
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        resolve_model_token_limits,
+    )
+
     rows: list[dict[str, object]] = []
     for item in models:
         model_id = str(item.get("id") or item.get("name") or "").removeprefix("models/")
         if not model_id:
             continue
+        def_in, def_out = resolve_model_token_limits(model_id)
+        raw_in = item.get("inputTokenLimit")
+        raw_out = item.get("outputTokenLimit")
+        in_limit = (
+            int(raw_in)
+            if isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and int(raw_in) > 0
+            else def_in
+        )
+        out_limit = (
+            int(raw_out)
+            if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and int(raw_out) > 0
+            else def_out
+        )
+        variants_list = [
+            f"{model_id}-{suffix}" for suffix, _, _ in supported_channels_for_model(model_id)
+        ]
         rows.append(
             {
                 "id": model_id,
                 "displayName": item.get("displayName") or model_id,
                 "chat": is_chat_model(model_id),
-                "input_limit": item.get("inputTokenLimit"),
-                "output_limit": item.get("outputTokenLimit"),
+                "input_limit": in_limit,
+                "output_limit": out_limit,
                 "tier": item.get("tier") or item.get("requiredTier"),
                 "probe": replies.get(model_id) if probe else None,
-                "variants": [
-                    f"{model_id}-流式",
-                    f"{model_id}-假流式",
-                    f"{model_id}-抗截断",
-                ],
+                "variants": variants_list,
             }
         )
     account = (
@@ -1115,6 +1134,12 @@ async def pool_model_quotas(
     enabled_thinking_map = (
         raw_thinking_vars if isinstance(raw_thinking_vars, dict) else {}
     )
+    raw_image_defaults = model_catalog.get("image_defaults")
+    image_defaults_map = (
+        raw_image_defaults if isinstance(raw_image_defaults, dict) else {}
+    )
+    raw_image_vars = model_catalog.get("enabled_image_variants")
+    enabled_image_map = raw_image_vars if isinstance(raw_image_vars, dict) else {}
 
     service = runtime_state.account_service
     rotator = runtime_state.rotator
@@ -1241,9 +1266,20 @@ async def pool_model_quotas(
         else:
             status = "available"
 
+        from aistudio_api.application.enhancements import (
+            get_image_model_capabilities,
+            supported_channels_for_model,
+            supports_anti_truncation,
+        )
+
         category = classify_model_category(mid)
         category_label = MODEL_CATEGORY_LABELS.get(category, category)
         lower_mid = mid.lower()
+        supports_at = supports_anti_truncation(mid)
+        channel_keys = [suffix for suffix, _, _ in supported_channels_for_model(mid)]
+        img_caps = get_image_model_capabilities(mid)
+        is_image = bool(img_caps.get("is_image"))
+
         raw_model_dis_vars = disabled_variants_map.get(lower_mid)
         model_dis_vars = {
             str(x).strip()
@@ -1253,14 +1289,24 @@ async def pool_model_quotas(
         model_thinking = (
             raw_model_thinking if isinstance(raw_model_thinking, dict) else {}
         )
-        variants_enabled = {
-            v: (v not in model_dis_vars) for v in ("流式", "假流式", "抗截断")
-        }
+        raw_model_img_def = image_defaults_map.get(lower_mid)
+        model_img_def = raw_model_img_def if isinstance(raw_model_img_def, dict) else {}
+        raw_model_img_vars = enabled_image_map.get(lower_mid)
+        model_img_vars = (
+            raw_model_img_vars if isinstance(raw_model_img_vars, dict) else {}
+        )
+        variants_enabled = {v: (v not in model_dis_vars) for v in channel_keys}
         thinking_enabled = {
             v: list(model_thinking.get(v) or [])
             if isinstance(model_thinking.get(v), list)
             else []
-            for v in ("流式", "假流式", "抗截断")
+            for v in channel_keys
+        }
+        image_variants_enabled = {
+            v: list(model_img_vars.get(v) or [])
+            if isinstance(model_img_vars.get(v), list)
+            else []
+            for v in channel_keys
         }
 
         cards.append(
@@ -1268,6 +1314,9 @@ async def pool_model_quotas(
                 "id": mid,
                 "displayName": m["displayName"],
                 "chat": bool(m["chat"]),
+                "is_image": is_image,
+                "supports_anti_truncation": supports_at,
+                "image_capabilities": img_caps if is_image else None,
                 "category": category,
                 "category_label": category_label,
                 "is_4n": "neon" in lower_mid,
@@ -1281,12 +1330,19 @@ async def pool_model_quotas(
                 "cooling_accounts": cooling_count,
                 "total_tokens": total_tokens,
                 "required_tiers": req_tiers,
-                "variants": [f"{mid}-流式", f"{mid}-假流式", f"{mid}-抗截断"],
+                "variants": [f"{mid}-{v}" for v in channel_keys],
                 "catalog": {
                     "category_enabled": category not in disabled_categories,
                     "model_enabled": lower_mid not in disabled_models,
                     "variants_enabled": variants_enabled,
                     "thinking_enabled": thinking_enabled,
+                    "image_default": {
+                        "aspect_ratio": str(model_img_def.get("aspect_ratio") or "auto"),
+                        "image_size": str(model_img_def.get("image_size") or "auto"),
+                    }
+                    if is_image
+                    else None,
+                    "image_variants_enabled": image_variants_enabled if is_image else None,
                 },
                 "accounts": account_details,
             }
@@ -1382,13 +1438,15 @@ class ModelCatalogUpdateRequest(BaseModel):
     disabled_models: list[str] | None = None
     disabled_variants: dict[str, list[str]] | None = None
     enabled_thinking_variants: dict[str, dict[str, list[str]]] | None = None
+    image_defaults: dict[str, dict[str, str]] | None = None
+    enabled_image_variants: dict[str, dict[str, list[str]]] | None = None
 
 
 @protected_router.put("/pool/model-catalog")
 async def update_pool_model_catalog(
     req: ModelCatalogUpdateRequest,
 ) -> dict[str, object]:
-    """修改客户端模型列表拉取开关配置（按分类/模型/变体/强制思考强度），持久化到 config.yaml 并热重载。"""
+    """修改客户端模型列表拉取开关配置（按分类/模型/变体/强制思考强度/图片参数），持久化到 config.yaml 并热重载。"""
     from aistudio_api.infrastructure.gateway.model_defaults import (
         update_configured_model_catalog,
     )
@@ -1402,6 +1460,10 @@ async def update_pool_model_catalog(
         payload["disabled_variants"] = req.disabled_variants
     if req.enabled_thinking_variants is not None:
         payload["enabled_thinking_variants"] = req.enabled_thinking_variants
+    if req.image_defaults is not None:
+        payload["image_defaults"] = req.image_defaults
+    if req.enabled_image_variants is not None:
+        payload["enabled_image_variants"] = req.enabled_image_variants
     try:
         updated = update_configured_model_catalog(payload)
     except ValueError as e:

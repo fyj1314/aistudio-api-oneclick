@@ -373,7 +373,7 @@ async def _generate_inner(
     网关把它解包成普通正文；**只发一次上游请求，不续写、不重跑**。
     ``-流式`` / ``-假流式`` / 基础名不注入、不改写，原样透传。
     """
-    req = apply_flags_to_request(req, flags)  # type: ignore[assignment]
+    req = apply_flags_to_request(req, flags, model_id=model_path)  # type: ignore[assignment]
     if not (flags.anti_truncation and flags.explicit_anti_truncation):
         return await _do_generate_content(model_path, req, client)  # type: ignore[return-value]
 
@@ -1552,7 +1552,7 @@ async def handle_gemini_generate_content(
     resolved_path = await resolve_model_path(
         effective_flags.model_hint or model_path, client
     )
-    req = apply_flags_to_request(req, effective_flags)  # type: ignore[assignment]
+    req = apply_flags_to_request(req, effective_flags, model_id=resolved_path)  # type: ignore[assignment]
     if stream:
         # 抗截断 / 假流式同源：上游一次取回完整响应，网关再切片成 SSE 合成流。
         # ``-流式`` 显式要求真流式直通（force_stream），优先级最高。

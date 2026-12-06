@@ -276,6 +276,159 @@ async def test_model_catalog_switches_hide_pull_only_while_direct_calls_work(
                 "disabled_models": [],
                 "disabled_variants": {},
                 "enabled_thinking_variants": {},
+                "image_defaults": {},
+                "enabled_image_variants": {},
+            }
+        )
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_image_models_capabilities_defaults_suffix_overrides_and_pull_switches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aistudio_api.application.enhancements import get_image_model_capabilities
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_configured_model_catalog,
+    )
+
+    # 1. 不同图片模型支持不同的画质与宽高比集合
+    pro_caps = get_image_model_capabilities("gemini-3-pro-image")
+    assert pro_caps["resolutions"] == ["1K", "2K", "4K"]
+    assert "1:1" in pro_caps["aspect_ratios"] and "1:4" not in pro_caps["aspect_ratios"]
+
+    flash2_caps = get_image_model_capabilities("gemini-3.1-flash-image")
+    assert flash2_caps["resolutions"] == ["512", "1K", "2K", "4K"]
+    assert "1:4" in flash2_caps["aspect_ratios"] and "8:1" in flash2_caps["aspect_ratios"]
+
+    legacy_caps = get_image_model_capabilities("gemini-2.5-flash-image")
+    assert legacy_caps["resolutions"] == []
+
+    monkeypatch.setattr(settings, "api_keys", frozenset())
+    monkeypatch.setattr(settings, "web_password", None)
+    fake_models = [
+        {"id": "gemini-3-pro-image", "displayName": "Nano Banana Pro"},
+        {"id": "gemini-3.1-flash-image", "displayName": "Nano Banana 2"},
+        {"id": "veo-3.1-generate-preview", "displayName": "Veo 3.1"},
+        {"id": "gemini-omni-1.1-flash", "displayName": "Gemini Omni 1.1 Flash"},
+        {"id": "gemini-3.8-flash", "displayName": "Gemini 3.8 Flash"},
+    ]
+    monkeypatch.setattr(model_discovery, "_cached_models", fake_models)
+    monkeypatch.setattr(model_discovery, "_last_fetched_at", 1e12)
+    monkeypatch.setattr(model_discovery, "_is_fallback", False)
+
+    mock_client = _mock_ready_client(monkeypatch)
+    captured_output_resolutions: list[object] = []
+
+    async def fake_generate_complete(model_path, req, client, flags):
+        applied = apply_flags_to_request(req, flags, model_id=model_path)
+        normalized = normalize_gemini_request(applied, model_path)
+        out_res = (normalized.generation_config_overrides or {}).get("output_resolution")
+        captured_output_resolutions.append((model_path, out_res))
+        return GeminiGenerateContentResponse(
+            candidates=[
+                GeminiCandidateResponse(
+                    content=GeminiContentResponse(
+                        role="model", parts=[GeminiPartResponse(text="ok")]
+                    ),
+                    finishReason="STOP",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(gemini, "generate_complete", fake_generate_complete)
+    app.dependency_overrides[get_client] = lambda: mock_client
+    try:
+        async with _build_client() as client:
+            # 2. 图片、视频等不支持抗截断的模型不暴露 -抗截断 变体
+            base_v1 = [x["id"] for x in (await client.get("/v1/models")).json()["data"]]
+            assert "gemini-3-pro-image-流式" in base_v1
+            assert "gemini-3-pro-image-假流式" in base_v1
+            assert "gemini-3-pro-image-抗截断" not in base_v1
+            assert "veo-3.1-generate-preview-抗截断" not in base_v1
+            assert "gemini-omni-1.1-flash-抗截断" not in base_v1
+            assert "gemini-3.8-flash-抗截断" in base_v1
+
+            # 3. 后台设置默认宽高比 1:1 + 画质 1K，并打开 1:1-1k 与 auto-1k 客户端拉取
+            put_res = await client.put(
+                "/pool/model-catalog",
+                json={
+                    "image_defaults": {
+                        "gemini-3-pro-image": {
+                            "aspect_ratio": "1:1",
+                            "image_size": "1K",
+                        }
+                    },
+                    "enabled_image_variants": {
+                        "gemini-3-pro-image": {"流式": ["1:1-1k", "auto-1k"]}
+                    },
+                },
+            )
+            assert put_res.status_code == 200
+
+            v1_ids = [x["id"] for x in (await client.get("/v1/models")).json()["data"]]
+            assert "gemini-3-pro-image-流式-1:1-1k" in v1_ids
+            assert "gemini-3-pro-image-流式-auto-1k" in v1_ids
+            assert "gemini-3-pro-image-流式-16:9-2k" not in v1_ids
+
+            v1beta_names = [
+                x["name"] for x in (await client.get("/v1beta/models")).json()["models"]
+            ]
+            assert "models/gemini-3-pro-image-流式-1:1-1k" in v1beta_names
+            assert "models/gemini-3-pro-image-流式-auto-1k" in v1beta_names
+
+            # 4. 直接调用默认变体 / 显式画幅画质后缀 / 未开启拉取的后缀均可生效
+            for model_name in (
+                "gemini-3-pro-image-流式",
+                "gemini-3-pro-image-流式-1:1-1k",
+                "gemini-3-pro-image-流式-auto-1k",
+                "gemini-3-pro-image-流式-16:9-2k",
+                "gemini-3.1-flash-image-流式-9:16-512",
+            ):
+                r = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "draw"}],
+                        "stream": False,
+                    },
+                )
+                assert r.status_code == 200
+
+            assert captured_output_resolutions == [
+                ("gemini-3-pro-image", ["1:1", "1K"]),
+                ("gemini-3-pro-image", ["1:1", "1K"]),
+                ("gemini-3-pro-image", [None, "1K"]),
+                ("gemini-3-pro-image", ["16:9", "2K"]),
+                ("gemini-3.1-flash-image", ["9:16", "512"]),
+            ]
+
+            # 5. 控制台额度卡片包含图片模型元信息与当前默认配置
+            quotas = (await client.get("/pool/model-quotas?chat_only=false")).json()
+            pro_card = next(m for m in quotas["models"] if m["id"] == "gemini-3-pro-image")
+            assert pro_card["is_image"] is True
+            assert pro_card["supports_anti_truncation"] is False
+            assert pro_card["variants"] == [
+                "gemini-3-pro-image-流式",
+                "gemini-3-pro-image-假流式",
+            ]
+            assert pro_card["catalog"]["image_default"] == {
+                "aspect_ratio": "1:1",
+                "image_size": "1K",
+            }
+            assert pro_card["catalog"]["image_variants_enabled"]["流式"] == [
+                "1:1-1k",
+                "auto-1k",
+            ]
+    finally:
+        update_configured_model_catalog(
+            {
+                "disabled_categories": [],
+                "disabled_models": [],
+                "disabled_variants": {},
+                "enabled_thinking_variants": {},
+                "image_defaults": {},
+                "enabled_image_variants": {},
             }
         )
         app.dependency_overrides.clear()

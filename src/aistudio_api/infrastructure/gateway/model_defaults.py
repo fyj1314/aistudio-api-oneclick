@@ -460,12 +460,14 @@ def _default_config() -> dict[str, object]:
                 "include_base": False,
                 "max_entries": 0,
             },
-            # 客户端模型拉取开关：默认全部模型/分类/三变体均允许拉取，强制思考强度默认关闭
+            # 客户端模型拉取开关：默认全部模型/分类/支持通道均允许拉取，思考/图片变体默认按需开启
             "model_catalog": {
                 "disabled_categories": [],
                 "disabled_models": [],
                 "disabled_variants": {},
                 "enabled_thinking_variants": {},
+                "image_defaults": {},
+                "enabled_image_variants": {},
             },
         },
         "tier_quotas": {
@@ -1262,7 +1264,12 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
                     raise ValueError(
                         f"enhancements.model_catalog.{list_key} 必须是列表"
                     )
-            for dict_key in ("disabled_variants", "enabled_thinking_variants"):
+            for dict_key in (
+                "disabled_variants",
+                "enabled_thinking_variants",
+                "image_defaults",
+                "enabled_image_variants",
+            ):
                 if dict_key in mc and mc[dict_key] is not None and not isinstance(
                     mc[dict_key], dict
                 ):
@@ -1542,6 +1549,78 @@ def get_configured_auto_retry_settings() -> dict[str, int | bool]:
     return {"enabled": enabled, "max_retries": max_retries}
 
 
+def resolve_model_token_limits(model_id: str | None) -> tuple[int, int]:
+    """返回各模型真实支持的 (inputTokenLimit, outputTokenLimit) 默认上限。"""
+    from aistudio_api.application.enhancements import split_model_flags
+
+    raw = (model_id or "").strip().removeprefix("models/")
+    base, _, _ = split_model_flags(raw)
+    lowered = (base or raw).strip().lower()
+    if not lowered:
+        return (1_048_576, 65_536)
+
+    # 决策 / 嵌入模型
+    if "decision" in lowered:
+        return (262_144, 1)
+    if "embedding" in lowered:
+        return (2_048, 1)
+
+    # 生图模型（MakerSuite 上游对 3.1-flash-image / 3-pro-image / 2.5-flash-image 限制输入为 65,536）
+    if any(tok in lowered for tok in ("image", "imagen", "nano-banana")):
+        if "3.1-flash-lite-image" in lowered:
+            return (65_536, 4_096)
+        if "nano-banana-2.1" in lowered:
+            return (131_072, 32_768)
+        return (65_536, 32_768)
+
+    # 语音合成 TTS
+    if "tts" in lowered:
+        return (8_192, 16_384)
+
+    # 视频 / 音乐 / 实时
+    if "omni" in lowered:
+        return (131_072, 65_536)
+    if "veo" in lowered:
+        return (1_024, 8_192)
+    if "lyria" in lowered:
+        return (32_768, 8_192)
+    if "live" in lowered or "transcribe" in lowered:
+        return (131_072, 8_192)
+
+    # 开源 Gemma 系列
+    if "gemma-4" in lowered:
+        return (262_144, 8_192)
+    if "gemma-3" in lowered:
+        return (131_072, 8_192)
+    if "gemma" in lowered:
+        return (8_192, 8_192)
+
+    # Gemini 4 / 3.x / 2.5 / latest 主力对话模型
+    if any(
+        tok in lowered
+        for tok in (
+            "gemini-4",
+            "gemini-3",
+            "gemini-2.5",
+            "gemini-pro-latest",
+            "gemini-flash-latest",
+            "gemini-flash-lite-latest",
+            "deep-research",
+            "hydrogen",
+            "argon",
+            "neon",
+            "carbon",
+        )
+    ):
+        return (1_048_576, 65_536)
+
+    # Gemini 2.0 及更早模型
+    if "gemini-2.0" in lowered or "gemini-1." in lowered:
+        return (1_048_576, 8_192)
+
+    return (1_048_576, 65_536)
+
+
 def normalize_model_catalog(raw: object) -> dict[str, object]:
     """规范化客户端模型列表拉取控制配置。"""
     src = raw if isinstance(raw, dict) else {}
@@ -1605,11 +1684,62 @@ def normalize_model_catalog(raw: object) -> dict[str, object]:
             if per_var:
                 enabled_thinking_variants[mid] = per_var
 
+    from aistudio_api.application.enhancements import (
+        format_image_variant_spec,
+        normalize_image_aspect_ratio,
+        normalize_image_size,
+        parse_image_variant_spec,
+    )
+
+    raw_img_defaults = src.get("image_defaults")
+    image_defaults: dict[str, dict[str, str]] = {}
+    if isinstance(raw_img_defaults, dict):
+        for mk, mv in raw_img_defaults.items():
+            mid = str(mk).strip().removeprefix("models/").lower()
+            if not mid or not isinstance(mv, dict):
+                continue
+            entry: dict[str, str] = {}
+            ratio = normalize_image_aspect_ratio(
+                mv.get("aspect_ratio", mv.get("aspectRatio"))
+            )
+            if ratio and ratio != "auto":
+                entry["aspect_ratio"] = ratio
+            size = normalize_image_size(mv.get("image_size", mv.get("imageSize")))
+            if size and size != "auto":
+                entry["image_size"] = size
+            if entry:
+                image_defaults[mid] = entry
+
+    raw_img_vars = src.get("enabled_image_variants")
+    enabled_image_variants: dict[str, dict[str, list[str]]] = {}
+    if isinstance(raw_img_vars, dict):
+        for mk, mv in raw_img_vars.items():
+            mid = str(mk).strip().removeprefix("models/").lower()
+            if not mid or not isinstance(mv, dict):
+                continue
+            per_var_img: dict[str, list[str]] = {}
+            for vk in ("流式", "假流式"):
+                specs = mv.get(vk)
+                if not isinstance(specs, (list, tuple, set)):
+                    continue
+                cleaned_specs: list[str] = []
+                for sp in specs:
+                    r_part, s_part = parse_image_variant_spec(str(sp))
+                    norm_sp = format_image_variant_spec(r_part, s_part)
+                    if norm_sp and norm_sp not in cleaned_specs:
+                        cleaned_specs.append(norm_sp)
+                if cleaned_specs:
+                    per_var_img[vk] = cleaned_specs
+            if per_var_img:
+                enabled_image_variants[mid] = per_var_img
+
     return {
         "disabled_categories": disabled_categories,
         "disabled_models": disabled_models,
         "disabled_variants": disabled_variants,
         "enabled_thinking_variants": enabled_thinking_variants,
+        "image_defaults": image_defaults,
+        "enabled_image_variants": enabled_image_variants,
     }
 
 
@@ -1619,6 +1749,22 @@ def get_configured_model_catalog(
     """获取客户端模型列表拉取控制配置。"""
     enh = get_configured_enhancements(config_path=config_path)
     return normalize_model_catalog(enh.get("model_catalog"))
+
+
+def get_configured_image_model_defaults(
+    model_id: str | None,
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """获取指定图片模型的后台默认画幅与画质配置。"""
+    clean_id = str(model_id or "").strip().removeprefix("models/").lower()
+    if not clean_id:
+        return {}
+    catalog = get_configured_model_catalog(config_path=config_path)
+    raw_defaults = catalog.get("image_defaults")
+    if not isinstance(raw_defaults, dict):
+        return {}
+    entry = raw_defaults.get(clean_id)
+    return dict(entry) if isinstance(entry, dict) else {}
 
 
 def update_configured_model_catalog(
@@ -1641,6 +1787,8 @@ def update_configured_model_catalog(
         "disabled_models",
         "disabled_variants",
         "enabled_thinking_variants",
+        "image_defaults",
+        "enabled_image_variants",
     ):
         if key in payload and payload[key] is not None:
             merged[key] = payload[key]

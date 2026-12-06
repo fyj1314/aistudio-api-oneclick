@@ -68,6 +68,8 @@ enhancements:
     disabled_models: []
     disabled_variants: {}
     enabled_thinking_variants: {}
+    image_defaults: {}
+    enabled_image_variants: {}
 paid_model_rules:
   ultra_required:
     contains:

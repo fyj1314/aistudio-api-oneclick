@@ -46,6 +46,8 @@ const modelCatalog = ref<ModelCatalogConfig>({
   disabled_models: [],
   disabled_variants: {},
   enabled_thinking_variants: {},
+  image_defaults: {},
+  enabled_image_variants: {},
 })
 const loading = ref(false)
 const chatOnly = ref(false)
@@ -54,6 +56,7 @@ const selectedCategory = ref<string>('all')
 const searchQuery = ref('')
 const expandedControlModels = ref<Record<string, boolean>>({})
 const savingCatalog = ref(false)
+const imageDraftSelection = ref<Record<string, { ratio: string; size: string }>>({})
 
 const VARIANT_CHANNELS = [
   { key: '流式', label: '流式' },
@@ -187,6 +190,150 @@ function countEnabledThinkingForModel(card: ModelQuotaCard): number {
   const lower = card.id.toLowerCase()
   const perVar = modelCatalog.value.enabled_thinking_variants[lower] || {}
   return Object.values(perVar).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0)
+}
+
+function channelsForCard(card: ModelQuotaCard) {
+  if (card.supports_anti_truncation === false || card.is_image) {
+    return VARIANT_CHANNELS.filter((c) => c.key !== '抗截断')
+  }
+  return VARIANT_CHANNELS
+}
+
+function getImageDefaultOf(card: ModelQuotaCard): { aspect_ratio: string; image_size: string } {
+  const lower = card.id.toLowerCase()
+  const saved = modelCatalog.value.image_defaults?.[lower]
+  const fromCard = card.catalog?.image_default
+  return {
+    aspect_ratio: saved?.aspect_ratio || fromCard?.aspect_ratio || 'auto',
+    image_size: saved?.image_size || fromCard?.image_size || 'auto',
+  }
+}
+
+function formatImageSizeLabel(res: string): string {
+  if (!res || res === 'auto') return '自动'
+  if (res === '512') return '512px'
+  return res
+}
+
+function buildImageVariantSpec(ratio: string, size: string): string | null {
+  const cleanRatio = (ratio || 'auto').trim().toLowerCase()
+  const cleanSize = (size || 'auto').trim().toLowerCase()
+  const hasSize = cleanSize && cleanSize !== 'auto'
+  const hasRatio = cleanRatio && cleanRatio !== 'auto'
+  if (hasSize) return `${cleanRatio || 'auto'}-${cleanSize}`
+  if (hasRatio) return cleanRatio
+  return null
+}
+
+function getImagePresets(card: ModelQuotaCard): string[] {
+  const ratios = card.image_capabilities?.aspect_ratios || ['auto', '1:1', '16:9', '9:16']
+  const resolutions = card.image_capabilities?.resolutions || []
+  const candidates: Array<[string, string]> = resolutions.length
+    ? [
+        ['auto', resolutions.includes('1K') ? '1K' : resolutions[0]],
+        ['1:1', resolutions.includes('1K') ? '1K' : resolutions[0]],
+        ['16:9', resolutions.includes('1K') ? '1K' : resolutions[0]],
+        ['9:16', resolutions.includes('1K') ? '1K' : resolutions[0]],
+        ...(resolutions.includes('2K') ? [['1:1', '2K'] as [string, string]] : []),
+        ...(resolutions.includes('4K') ? [['1:1', '4K'] as [string, string]] : []),
+        ...(resolutions.includes('512') ? [['1:1', '512'] as [string, string]] : []),
+      ]
+    : [
+        ['1:1', 'auto'],
+        ['16:9', 'auto'],
+        ['9:16', 'auto'],
+        ['3:4', 'auto'],
+        ['4:3', 'auto'],
+      ]
+  const out: string[] = []
+  for (const [r, s] of candidates) {
+    if (!ratios.includes(r)) continue
+    const spec = buildImageVariantSpec(r, s)
+    if (spec && !out.includes(spec)) out.push(spec)
+  }
+  return out
+}
+
+function getEnabledImageSpecs(card: ModelQuotaCard, channel: string): string[] {
+  const lower = card.id.toLowerCase()
+  const root = modelCatalog.value.enabled_image_variants || {}
+  const perVar = root[lower] || card.catalog?.image_variants_enabled || {}
+  const list = perVar[channel]
+  return Array.isArray(list) ? list : []
+}
+
+function isImageVariantPullEnabled(card: ModelQuotaCard, channel: string, spec: string): boolean {
+  return getEnabledImageSpecs(card, channel).includes(spec)
+}
+
+function countEnabledImageVariants(card: ModelQuotaCard): number {
+  const lower = card.id.toLowerCase()
+  const perVar = (modelCatalog.value.enabled_image_variants || {})[lower] || {}
+  return Object.values(perVar).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0)
+}
+
+function getDraftForChannel(card: ModelQuotaCard, channel: string): { ratio: string; size: string } {
+  const key = `${card.id}::${channel}`
+  if (!imageDraftSelection.value[key]) {
+    const resolutions = card.image_capabilities?.resolutions || []
+    imageDraftSelection.value[key] = {
+      ratio: '1:1',
+      size: resolutions.includes('1K') ? '1K' : (resolutions[0] || 'auto'),
+    }
+  }
+  return imageDraftSelection.value[key]
+}
+
+async function setImageDefault(card: ModelQuotaCard, ratio: string, size: string) {
+  const key = card.id.toLowerCase()
+  const nextDefaults: Record<string, { aspect_ratio?: string; image_size?: string }> = {
+    ...(modelCatalog.value.image_defaults || {}),
+  }
+  const entry: { aspect_ratio?: string; image_size?: string } = {}
+  if (ratio && ratio !== 'auto') entry.aspect_ratio = ratio
+  if (size && size !== 'auto') entry.image_size = size
+  if (Object.keys(entry).length > 0) nextDefaults[key] = entry
+  else delete nextDefaults[key]
+
+  await saveCatalogUpdate(
+    { ...modelCatalog.value, image_defaults: nextDefaults },
+    `${card.id} 默认生图参数已设为：画幅 ${ratio === 'auto' ? '自动' : ratio} · 画质 ${formatImageSizeLabel(size)}`,
+  )
+}
+
+async function toggleImageVariantPull(card: ModelQuotaCard, channel: string, spec: string) {
+  const key = card.id.toLowerCase()
+  const nextRoot: Record<string, Record<string, string[]>> = {
+    ...(modelCatalog.value.enabled_image_variants || {}),
+  }
+  const perVar: Record<string, string[]> = { ...(nextRoot[key] || {}) }
+  const current = new Set(perVar[channel] || [])
+  const enabling = !current.has(spec)
+  if (enabling) current.add(spec)
+  else current.delete(spec)
+  if (current.size > 0) perVar[channel] = Array.from(current)
+  else delete perVar[channel]
+  if (Object.keys(perVar).length > 0) nextRoot[key] = perVar
+  else delete nextRoot[key]
+
+  await saveCatalogUpdate(
+    { ...modelCatalog.value, enabled_image_variants: nextRoot },
+    `${card.id}-${channel}-${spec}：已${enabling ? '开启' : '关闭'}客户端拉取（手写仍可调用）`,
+  )
+}
+
+async function addDraftImageVariant(card: ModelQuotaCard, channel: string) {
+  const draft = getDraftForChannel(card, channel)
+  const spec = buildImageVariantSpec(draft.ratio, draft.size)
+  if (!spec) {
+    toast.error('请至少选择一个非自动的画幅或画质')
+    return
+  }
+  if (isImageVariantPullEnabled(card, channel, spec)) {
+    toast.success(`${card.id}-${channel}-${spec} 已在拉取列表中`)
+    return
+  }
+  await toggleImageVariantPull(card, channel, spec)
 }
 
 async function toggleCategoryPull(cat: ModelCategoryInfo) {
@@ -752,9 +899,15 @@ usePolling(loadData, 15000)
                 class="inline-flex items-center gap-0.5 text-[11px] font-medium text-slate-600 hover:text-brand-700 cursor-pointer"
                 @click="toggleCardExpand(card.id)"
               >
-                <span>思考/开关</span>
+                <span>{{ card.is_image ? '画幅/画质' : (card.supports_anti_truncation === false ? '通道开关' : '思考/开关') }}</span>
                 <span
-                  v-if="countEnabledThinkingForModel(card) > 0"
+                  v-if="card.is_image && (getImageDefaultOf(card).aspect_ratio !== 'auto' || getImageDefaultOf(card).image_size !== 'auto' || countEnabledImageVariants(card) > 0)"
+                  class="rounded-full bg-brand-100 text-brand-700 px-1.5 text-[9px] font-mono"
+                >
+                  {{ getImageDefaultOf(card).aspect_ratio === 'auto' ? 'auto' : getImageDefaultOf(card).aspect_ratio }}{{ getImageDefaultOf(card).image_size !== 'auto' ? '·' + formatImageSizeLabel(getImageDefaultOf(card).image_size) : '' }}{{ countEnabledImageVariants(card) > 0 ? ` +${countEnabledImageVariants(card)}` : '' }}
+                </span>
+                <span
+                  v-else-if="!card.is_image && countEnabledThinkingForModel(card) > 0"
                   class="rounded-full bg-brand-100 text-brand-700 px-1 text-[9px] font-mono"
                 >
                   +{{ countEnabledThinkingForModel(card) }}
@@ -773,16 +926,67 @@ usePolling(loadData, 15000)
             </div>
           </div>
 
-          <!-- 展开面板：流式 / 假流式（非流） / 抗截断 + 各自底下的 low / medium / high / extra high 强制思考强度开关 -->
+          <!-- 展开面板：图片模型（默认画幅/画质 + 拉取变体开关）或对话模型（流式/假流式/抗截断 + 思考强度开关） -->
           <div
             v-if="expandedControlModels[card.id]"
             class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/90 p-2.5 space-y-2 text-[11px]"
           >
+            <!-- 图片模型默认画幅 & 画质设置 -->
+            <div
+              v-if="card.is_image && card.image_capabilities"
+              class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-2.5 space-y-2"
+            >
+              <div class="font-semibold text-slate-800 dark:text-slate-100">
+                直接调用 <code class="font-mono text-[10px] text-brand-600 dark:text-indigo-300">{{ card.id }}-流式 / -假流式</code> 的默认画幅与画质
+              </div>
+
+              <div class="space-y-1">
+                <div class="text-[10px] text-slate-500 dark:text-slate-400">宽高比（Aspect ratio）</div>
+                <div class="flex flex-wrap gap-1">
+                  <button
+                    v-for="ratio in card.image_capabilities.aspect_ratios"
+                    :key="ratio"
+                    type="button"
+                    :disabled="savingCatalog"
+                    class="rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer"
+                    :class="getImageDefaultOf(card).aspect_ratio === ratio
+                      ? 'border-brand-500 bg-brand-600 text-white font-semibold'
+                      : 'border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-brand-300'"
+                    @click="setImageDefault(card, ratio, getImageDefaultOf(card).image_size)"
+                  >
+                    {{ ratio === 'auto' ? 'auto (自动)' : ratio }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="space-y-1 pt-1 border-t border-slate-100 dark:border-slate-700/80">
+                <div class="text-[10px] text-slate-500 dark:text-slate-400">画质 / 分辨率（Resolution）</div>
+                <div v-if="card.image_capabilities.resolutions.length" class="flex flex-wrap gap-1">
+                  <button
+                    v-for="res in ['auto', ...card.image_capabilities.resolutions]"
+                    :key="res"
+                    type="button"
+                    :disabled="savingCatalog"
+                    class="rounded-md border px-2 py-0.5 font-mono text-[10px] transition-colors cursor-pointer"
+                    :class="getImageDefaultOf(card).image_size === res
+                      ? 'border-brand-500 bg-brand-600 text-white font-semibold'
+                      : 'border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-brand-300'"
+                    @click="setImageDefault(card, getImageDefaultOf(card).aspect_ratio, res)"
+                  >
+                    {{ res === 'auto' ? '默认' : formatImageSizeLabel(res) }}
+                  </button>
+                </div>
+                <div v-else class="text-[10px] text-slate-400">
+                  当前模型画质固定（仅支持宽高比设置）。
+                </div>
+              </div>
+            </div>
+
             <div class="text-[10px] text-slate-600 dark:text-slate-300">
               滑动开关控制是否在客户端「拉取模型」显示（关闭后手写变体名仍可直连调用）：
             </div>
             <div
-              v-for="ch in VARIANT_CHANNELS"
+              v-for="ch in channelsForCard(card)"
               :key="ch.key"
               class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-2 space-y-2"
             >
@@ -818,7 +1022,89 @@ usePolling(loadData, 15000)
                   <span>{{ isVariantPullEnabled(card, ch.key) ? '开' : '关' }}</span>
                 </button>
               </div>
-              <div class="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-700/80">
+
+              <!-- 图片模型：按画幅/画质添加及开关客户端拉取变体 -->
+              <div
+                v-if="card.is_image && card.image_capabilities"
+                class="space-y-2 pt-1 border-t border-slate-100 dark:border-slate-700/80"
+              >
+                <div class="flex flex-wrap items-center gap-1">
+                  <button
+                    v-for="spec in getImagePresets(card)"
+                    :key="spec"
+                    type="button"
+                    :disabled="savingCatalog"
+                    class="rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer"
+                    :class="isImageVariantPullEnabled(card, ch.key, spec)
+                      ? 'border-emerald-400 bg-emerald-50 text-emerald-800 font-semibold dark:border-emerald-500/50 dark:bg-emerald-950/50 dark:text-emerald-200'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-brand-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'"
+                    :title="`${isImageVariantPullEnabled(card, ch.key, spec) ? '关闭' : '开启'} ${card.id}-${ch.key}-${spec} 拉取`"
+                    @click="toggleImageVariantPull(card, ch.key, spec)"
+                  >
+                    {{ isImageVariantPullEnabled(card, ch.key, spec) ? '✓ ' : '+ ' }}{{ spec }}
+                  </button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <select
+                    v-model="getDraftForChannel(card, ch.key).ratio"
+                    class="rounded border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:text-slate-200 outline-none"
+                  >
+                    <option v-for="r in card.image_capabilities.aspect_ratios" :key="r" :value="r">
+                      {{ r === 'auto' ? 'auto (自动)' : r }}
+                    </option>
+                  </select>
+                  <select
+                    v-if="card.image_capabilities.resolutions.length"
+                    v-model="getDraftForChannel(card, ch.key).size"
+                    class="rounded border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:text-slate-200 outline-none"
+                  >
+                    <option value="auto">默认画质</option>
+                    <option v-for="s in card.image_capabilities.resolutions" :key="s" :value="s">
+                      {{ formatImageSizeLabel(s) }}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    :disabled="savingCatalog"
+                    class="rounded border border-brand-300 bg-brand-50 text-brand-700 hover:bg-brand-100 dark:border-indigo-500/40 dark:bg-indigo-950/60 dark:text-indigo-200 px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                    @click="addDraftImageVariant(card, ch.key)"
+                  >
+                    添加到拉取
+                  </button>
+                </div>
+
+                <div v-if="getEnabledImageSpecs(card, ch.key).length" class="flex flex-wrap gap-1.5">
+                  <div
+                    v-for="spec in getEnabledImageSpecs(card, ch.key)"
+                    :key="spec"
+                    class="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50/70 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/45 dark:text-emerald-200 px-1.5 py-0.5"
+                  >
+                    <button
+                      type="button"
+                      class="font-mono text-[10px] font-semibold cursor-pointer hover:underline"
+                      :title="`点击关闭 ${card.id}-${ch.key}-${spec} 拉取`"
+                      @click="toggleImageVariantPull(card, ch.key, spec)"
+                    >
+                      {{ spec }} ×
+                    </button>
+                    <button
+                      type="button"
+                      class="text-slate-500 hover:text-slate-800 dark:text-slate-300 dark:hover:text-white cursor-pointer"
+                      :title="`复制 ${card.id}-${ch.key}-${spec}`"
+                      @click.stop="copyText(`${card.id}-${ch.key}-${spec}`, '已复制图片模型变体')"
+                    >
+                      <Copy class="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 文本模型：思考强度拉取开关 -->
+              <div
+                v-else-if="card.chat"
+                class="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-700/80"
+              >
                 <div
                   v-for="lvl in THINKING_OPTIONS"
                   :key="lvl.key"

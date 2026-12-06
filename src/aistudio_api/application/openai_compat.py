@@ -645,6 +645,49 @@ def openai_request_to_gemini(
         )
         if is_image and "responseModalities" not in generation:
             generation["responseModalities"] = ["TEXT", "IMAGE"]
+        if is_image:
+            from aistudio_api.application.enhancements import (
+                normalize_image_aspect_ratio,
+                normalize_image_size,
+            )
+
+            extra_body = (
+                payload.get("extra_body")
+                if isinstance(payload.get("extra_body"), dict)
+                else {}
+            )
+            google_box = (
+                extra_body.get("google")
+                if isinstance(extra_body.get("google"), dict)
+                else {}
+            )
+            img_box = None
+            for box in (payload, extra_body, google_box):
+                cand = box.get("imageConfig") or box.get("image_config")
+                if isinstance(cand, dict):
+                    img_box = cand
+                    break
+            raw_ratio = (
+                (img_box or {}).get("aspectRatio")
+                or (img_box or {}).get("aspect_ratio")
+                or payload.get("aspect_ratio")
+                or payload.get("aspectRatio")
+            )
+            raw_size = (
+                (img_box or {}).get("imageSize")
+                or (img_box or {}).get("image_size")
+                or payload.get("image_size")
+                or payload.get("imageSize")
+            )
+            norm_ratio = normalize_image_aspect_ratio(raw_ratio)
+            norm_size = normalize_image_size(raw_size)
+            img_out: dict[str, str] = {}
+            if norm_ratio is not None:
+                img_out["aspectRatio"] = norm_ratio
+            if norm_size is not None:
+                img_out["imageSize"] = norm_size
+            if img_out:
+                generation["imageConfig"] = img_out
     except Exception:
         pass
 

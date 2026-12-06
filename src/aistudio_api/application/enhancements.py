@@ -154,7 +154,7 @@ def classify_model_category(model_id: str) -> str:
         return "chat_pro"
     return "research_agent"
 
-# 对外暴露的模型变体（模型列表里每个对话模型生成三条，后缀用中文）
+# 对外暴露的模型变体（对话模型生成三条；图片/视频/音频等不支持抗截断的模型只生成流式/假流式）
 MODEL_VARIANTS: tuple[tuple[str, str, str], ...] = (
     ("流式", "流式", "真流式：上游 SSE 直通，首包快、适合聊天"),
     ("假流式", "假流式", "假流式：上游非流式取全量，网关切片成 SSE，稳定但首包慢"),
@@ -164,6 +164,193 @@ MODEL_VARIANTS: tuple[tuple[str, str, str], ...] = (
         "抗截断：正文塞进函数参数一次性完整输出，单次请求、不续写",
     ),
 )
+
+# 不支持函数调用抗截断（output_text）的模型特征（图片/视频/音乐/语音/实时/决策/嵌入等）
+NO_ANTI_TRUNCATION_MARKERS: tuple[str, ...] = (
+    "image",
+    "imagen",
+    "nano-banana",
+    "veo",
+    "video",
+    "omni",
+    "lyria",
+    "tts",
+    "live",
+    "transcribe",
+    "embedding",
+    "decision",
+    "robotics",
+)
+
+# 图片模型宽高比与画质定义（auto = 不强制 aspectRatio，交由模型自动选择）
+IMAGE_ASPECT_RATIOS_STANDARD: tuple[str, ...] = (
+    "auto",
+    "1:1",
+    "9:16",
+    "16:9",
+    "3:4",
+    "4:3",
+    "3:2",
+    "2:3",
+    "5:4",
+    "4:5",
+    "21:9",
+)
+
+IMAGE_ASPECT_RATIOS_EXTENDED: tuple[str, ...] = (
+    "auto",
+    "1:1",
+    "1:4",
+    "1:8",
+    "2:3",
+    "3:2",
+    "3:4",
+    "4:1",
+    "4:3",
+    "4:5",
+    "5:4",
+    "8:1",
+    "9:16",
+    "16:9",
+    "21:9",
+)
+
+IMAGE_RESOLUTIONS_FLASH2: tuple[str, ...] = ("512", "1K", "2K", "4K")
+IMAGE_RESOLUTIONS_PRO: tuple[str, ...] = ("1K", "2K", "4K")
+IMAGE_RESOLUTIONS_NONE: tuple[str, ...] = ()
+
+IMAGE_RESOLUTION_ALIAS_MAP: dict[str, str] = {
+    "512": "512",
+    "512px": "512",
+    "0.5k": "512",
+    "1k": "1K",
+    "2k": "2K",
+    "4k": "4K",
+    "auto": "auto",
+}
+
+_VALID_IMAGE_ASPECT_RATIOS_SET: frozenset[str] = frozenset(IMAGE_ASPECT_RATIOS_EXTENDED)
+
+
+def is_image_model_name(model_id: str | None) -> bool:
+    """判断模型 ID 是否为生图模型。"""
+    lowered = (model_id or "").strip().lower().removeprefix("models/")
+    if not lowered:
+        return False
+    return any(marker in lowered for marker in ("image", "imagen", "nano-banana"))
+
+
+def supports_anti_truncation(model_id: str | None) -> bool:
+    """判断模型是否支持 -抗截断（output_text 工具注入）。"""
+    lowered = (model_id or "").strip().lower().removeprefix("models/")
+    if not lowered:
+        return True
+    return not any(marker in lowered for marker in NO_ANTI_TRUNCATION_MARKERS)
+
+
+def supported_channels_for_model(
+    model_id: str | None,
+) -> tuple[tuple[str, str, str], ...]:
+    """返回模型实际支持的通道变体列表（图片/视频等模型去掉抗截断）。"""
+    if supports_anti_truncation(model_id):
+        return MODEL_VARIANTS
+    return tuple(item for item in MODEL_VARIANTS if item[0] != "抗截断")
+
+
+def get_image_model_capabilities(model_id: str | None) -> dict[str, object]:
+    """返回图片模型支持的宽高比列表与可用画质/分辨率档位。"""
+    lowered = (model_id or "").strip().lower().removeprefix("models/")
+    if not is_image_model_name(lowered):
+        return {"is_image": False, "aspect_ratios": [], "resolutions": []}
+    if "2.5-flash-image" in lowered or "2.0-flash" in lowered or "imagen" in lowered:
+        ratios = list(IMAGE_ASPECT_RATIOS_STANDARD)
+        resolutions = list(IMAGE_RESOLUTIONS_NONE)
+    elif "3.1-flash" in lowered:
+        ratios = list(IMAGE_ASPECT_RATIOS_EXTENDED)
+        resolutions = list(IMAGE_RESOLUTIONS_FLASH2)
+    elif "nano-banana-2.1" in lowered:
+        ratios = list(IMAGE_ASPECT_RATIOS_EXTENDED)
+        resolutions = list(IMAGE_RESOLUTIONS_PRO)
+    else:
+        ratios = list(IMAGE_ASPECT_RATIOS_STANDARD)
+        resolutions = list(IMAGE_RESOLUTIONS_PRO)
+    return {
+        "is_image": True,
+        "aspect_ratios": ratios,
+        "resolutions": resolutions,
+    }
+
+
+def normalize_image_aspect_ratio(value: object) -> str | None:
+    """归一化宽高比（auto / 1:1 / 16:9 ...）；无效值返回 None。"""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in ("auto", "default", "自动"):
+        return "auto"
+    if text in _VALID_IMAGE_ASPECT_RATIOS_SET:
+        return text
+    return None
+
+
+def normalize_image_size(value: object) -> str | None:
+    """归一化图片画质（512 / 1K / 2K / 4K / auto）；无效值返回 None。"""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in ("default", "自动"):
+        return "auto"
+    return IMAGE_RESOLUTION_ALIAS_MAP.get(text)
+
+
+def format_image_size_suffix(size: str) -> str:
+    """生成模型名中的画质后缀（如 1K -> 1k, 512 -> 512）。"""
+    norm = normalize_image_size(size) or size.strip()
+    return norm.lower()
+
+
+def parse_image_variant_spec(spec: object) -> tuple[str | None, str | None]:
+    """解析图片拉取变体描述（如 '1:1-1k'、'auto-1k'、'1:1'、'2k'）。"""
+    raw = str(spec or "").strip().lower()
+    if not raw:
+        return None, None
+    ratio: str | None = None
+    size: str | None = None
+    for part in [p.strip() for p in raw.split("-") if p.strip()]:
+        if size is None:
+            s = normalize_image_size(part)
+            if s and s != "auto":
+                size = s
+                continue
+        if ratio is None:
+            r = normalize_image_aspect_ratio(part)
+            if r is not None:
+                ratio = r
+                continue
+        return None, None
+    return ratio, size
+
+
+def format_image_variant_spec(
+    aspect_ratio: object,
+    image_size: object = None,
+) -> str | None:
+    """归一化并拼装标准图片变体标识（如 '1:1-1k'、'auto-1k'、'1:1'）。"""
+    ratio = normalize_image_aspect_ratio(aspect_ratio)
+    size = normalize_image_size(image_size)
+    if size == "auto":
+        size = None
+    if ratio is None and size is None:
+        return None
+    if ratio is not None and size is not None:
+        return f"{ratio}-{format_image_size_suffix(size)}"
+    if ratio is not None:
+        return None if ratio == "auto" else ratio
+    return format_image_size_suffix(size or "")
 
 # 抗截断的「唯一正文出口」工具：模型把整轮内容写进 content 参数，网关再解包成正文。
 OUTPUT_TOOL_NAME = "output_text"
@@ -210,6 +397,8 @@ class EnhancementFlags:
     chunk_delay_ms: int = 0
     model_hint: str = ""
     forced_thinking_level: str | None = None
+    image_aspect_ratio: str | None = None
+    image_size: str | None = None
     sources: list[str] = field(default_factory=list)
 
     @property
@@ -234,15 +423,13 @@ def _config_section() -> tuple[dict[str, object], dict[str, object]]:
     )
 
 
-def apply_flags_to_request(req: object, flags: EnhancementFlags) -> object:
-    """按增强开关调整请求：注入手动强制思考强度，并在显式点名抗截断时丢掉 maxOutputTokens。
-
-    上游（AI Studio）会把思维链 token 计入 maxOutputTokens，客户端传 600 时
-    经常「思考完就没了」，表现为正文被截断。这里默认去掉该上限，让模型按上游
-    自己的长度预算一次写完；``-流式`` / ``-假流式`` / 基础名不改写正文工具与上限。
-    若模型名显式带有 ``-low`` / ``-medium`` / ``-high`` / ``-extra-high``（含 ``-extra high``），
-    则强制覆盖思考强度，不随自动档或客户端原参数漂移。
-    """
+def apply_flags_to_request(
+    req: object,
+    flags: EnhancementFlags,
+    *,
+    model_id: str | None = None,
+) -> object:
+    """按增强开关调整请求：注入思考强度、图片画幅/画质参数，并在显式抗截断时丢掉 maxOutputTokens。"""
     updated_req = req
     if flags.forced_thinking_level:
         from aistudio_api.api.schemas import GeminiGenerationConfig
@@ -264,6 +451,87 @@ def apply_flags_to_request(req: object, flags: EnhancementFlags) -> object:
         updated_req = updated_req.model_copy(  # type: ignore[attr-defined]
             update={"generationConfig": new_cfg, "reasoningEffort": None}
         )
+
+    effective_model = model_id or flags.model_hint
+    if is_image_model_name(effective_model):
+        from aistudio_api.api.schemas import GeminiGenerationConfig
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_image_model_defaults,
+        )
+
+        generation_config = getattr(updated_req, "generationConfig", None)
+        raw_img_cfg = (
+            getattr(generation_config, "imageConfig", None)
+            if generation_config is not None
+            else None
+        )
+        img_cfg = dict(raw_img_cfg) if isinstance(raw_img_cfg, dict) else {}
+
+        client_ratio = normalize_image_aspect_ratio(
+            img_cfg.get("aspectRatio", img_cfg.get("aspect_ratio"))
+        )
+        client_size = normalize_image_size(
+            img_cfg.get("imageSize", img_cfg.get("image_size"))
+        )
+        backend_defaults = get_configured_image_model_defaults(effective_model)
+        backend_ratio = normalize_image_aspect_ratio(backend_defaults.get("aspect_ratio"))
+        backend_size = normalize_image_size(backend_defaults.get("image_size"))
+
+        if flags.image_aspect_ratio is not None:
+            final_ratio = (
+                None if flags.image_aspect_ratio == "auto" else flags.image_aspect_ratio
+            )
+        elif client_ratio is not None:
+            final_ratio = None if client_ratio == "auto" else client_ratio
+        elif backend_ratio and backend_ratio != "auto":
+            final_ratio = backend_ratio
+        else:
+            final_ratio = None
+
+        if flags.image_size is not None:
+            final_size = None if flags.image_size == "auto" else flags.image_size
+        elif client_size is not None:
+            final_size = None if client_size == "auto" else client_size
+        elif backend_size and backend_size != "auto":
+            final_size = backend_size
+        else:
+            final_size = None
+
+        caps = get_image_model_capabilities(effective_model)
+        allowed_res = caps.get("resolutions")
+        if (
+            flags.image_size is None
+            and client_size is None
+            and isinstance(allowed_res, list)
+            and not allowed_res
+        ):
+            final_size = None
+
+        img_cfg.pop("aspect_ratio", None)
+        img_cfg.pop("image_size", None)
+        if final_ratio is not None:
+            img_cfg["aspectRatio"] = final_ratio
+        else:
+            img_cfg.pop("aspectRatio", None)
+        if final_size is not None:
+            img_cfg["imageSize"] = final_size
+        else:
+            img_cfg.pop("imageSize", None)
+
+        next_img_cfg: dict[str, object] | None = img_cfg if img_cfg else None
+        if generation_config is None:
+            if next_img_cfg is not None:
+                new_cfg = GeminiGenerationConfig(imageConfig=next_img_cfg)
+                updated_req = updated_req.model_copy(  # type: ignore[attr-defined]
+                    update={"generationConfig": new_cfg}
+                )
+        else:
+            new_cfg = generation_config.model_copy(
+                update={"imageConfig": next_img_cfg}
+            )
+            updated_req = updated_req.model_copy(  # type: ignore[attr-defined]
+                update={"generationConfig": new_cfg}
+            )
 
     if (
         not flags.anti_truncation
@@ -637,6 +905,26 @@ def build_model_variants(
                 if per_var:
                     enabled_thinking[key] = per_var
 
+    raw_img_vars = policy.get("enabled_image_variants")
+    enabled_image_variants: dict[str, dict[str, list[str]]] = {}
+    if isinstance(raw_img_vars, dict):
+        for mk, mv in raw_img_vars.items():
+            key = _clean(mk).strip().lower()
+            if key and isinstance(mv, dict):
+                per_var_img: dict[str, list[str]] = {}
+                for vk, specs in mv.items():
+                    if isinstance(specs, (list, tuple, set)):
+                        cleaned_specs: list[str] = []
+                        for sp in specs:
+                            r_part, s_part = parse_image_variant_spec(str(sp))
+                            norm_sp = format_image_variant_spec(r_part, s_part)
+                            if norm_sp and norm_sp not in cleaned_specs:
+                                cleaned_specs.append(norm_sp)
+                        if cleaned_specs:
+                            per_var_img[str(vk).strip()] = cleaned_specs
+                if per_var_img:
+                    enabled_image_variants[key] = per_var_img
+
     variants: list[dict[str, object]] = []
     for model in models:
         base_id = _clean(model.get("id") or model.get("name"))
@@ -651,10 +939,13 @@ def build_model_variants(
 
         model_dis_vars = disabled_variants.get(lower_base, set())
         model_enabled_thinking = enabled_thinking.get(lower_base, {})
+        model_enabled_img = enabled_image_variants.get(lower_base, {})
+        is_image = is_image_model_name(base_id)
+        channels = supported_channels_for_model(base_id)
         display = str(model.get("displayName") or base_id)
         if include_base:
             variants.append(dict(model))
-        for suffix, label, desc in MODEL_VARIANTS:
+        for suffix, label, desc in channels:
             if suffix not in model_dis_vars:
                 item = dict(model)
                 full_id = f"{base_id}-{suffix}"
@@ -665,6 +956,23 @@ def build_model_variants(
                 item["description"] = f"{desc}｜基础模型 {base_id}"
                 item["variant"] = suffix
                 variants.append(item)
+
+            if is_image:
+                for img_spec in model_enabled_img.get(suffix, ()):
+                    img_item = dict(model)
+                    img_full_id = f"{base_id}-{suffix}-{img_spec}"
+                    img_item["id"] = (
+                        f"models/{img_full_id}" if prefix_models else img_full_id
+                    )
+                    if "name" in img_item:
+                        img_item["name"] = f"models/{img_full_id}"
+                    img_item["displayName"] = f"{display}（{label} · {img_spec}）"
+                    img_item["description"] = (
+                        f"{desc}｜画幅/画质 {img_spec}｜基础模型 {base_id}"
+                    )
+                    img_item["variant"] = f"{suffix}-{img_spec}"
+                    variants.append(img_item)
+                continue
 
             enabled_for_var = model_enabled_thinking.get(suffix, set())
             if enabled_for_var:
@@ -691,14 +999,31 @@ def build_model_variants(
     return variants
 
 
-def split_model_flags_and_thinking(
-    model_id: str | None,
-) -> tuple[str, dict[str, bool], list[str], str | None]:
-    """剥离模型名后缀形式的能力开关与强制思考强度，返回 (基础模型名, 开关覆盖, 命中说明, 思考强度)。"""
-    raw = (model_id or "").strip()
+_IMAGE_SIZE_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("-512px", "512"),
+    ("-0.5k", "512"),
+    ("-512", "512"),
+    ("-1k", "1K"),
+    ("-2k", "2K"),
+    ("-4k", "4K"),
+)
+
+_IMAGE_RATIO_SUFFIXES: tuple[tuple[str, str], ...] = tuple(
+    (f"-{ratio}", ratio)
+    for ratio in sorted(IMAGE_ASPECT_RATIOS_EXTENDED, key=len, reverse=True)
+)
+
+
+def _strip_suffixes(
+    raw: str,
+    *,
+    allow_image_suffixes: bool,
+) -> tuple[str, dict[str, bool], list[str], str | None, str | None, str | None]:
     overrides: dict[str, bool] = {}
     hits: list[str] = []
     forced_thinking: str | None = None
+    image_ratio: str | None = None
+    image_size: str | None = None
     ordered_flags = sorted(
         MODEL_SUFFIX_FLAGS.items(), key=lambda item: len(item[0]), reverse=True
     )
@@ -709,6 +1034,27 @@ def split_model_flags_and_thinking(
     while changed and raw:
         changed = False
         lowered = raw.lower()
+        if allow_image_suffixes:
+            for suffix, size_val in _IMAGE_SIZE_SUFFIXES:
+                if lowered.endswith(suffix):
+                    raw = raw[: len(raw) - len(suffix)].rstrip("-")
+                    if image_size is None:
+                        image_size = size_val
+                    hits.append(suffix)
+                    changed = True
+                    break
+            if changed:
+                continue
+            for suffix, ratio_val in _IMAGE_RATIO_SUFFIXES:
+                if lowered.endswith(suffix):
+                    raw = raw[: len(raw) - len(suffix)].rstrip("-")
+                    if image_ratio is None:
+                        image_ratio = ratio_val
+                    hits.append(suffix)
+                    changed = True
+                    break
+            if changed:
+                continue
         for suffix, level in ordered_thinking:
             if lowered.endswith(suffix):
                 raw = raw[: len(raw) - len(suffix)].rstrip("-")
@@ -726,6 +1072,31 @@ def split_model_flags_and_thinking(
                 hits.append(suffix)
                 changed = True
                 break
+    return raw, overrides, hits, forced_thinking, image_ratio, image_size
+
+
+def split_model_flags_and_options(
+    model_id: str | None,
+) -> tuple[str, dict[str, bool], list[str], str | None, str | None, str | None]:
+    """剥离模型名后缀的能力开关、思考强度以及图片宽高比/画质参数。"""
+    raw = (model_id or "").strip()
+    if not raw:
+        return "", {}, [], None, None, None
+    img_res = _strip_suffixes(raw, allow_image_suffixes=True)
+    if (img_res[4] is not None or img_res[5] is not None) and is_image_model_name(
+        img_res[0]
+    ):
+        return img_res
+    return _strip_suffixes(raw, allow_image_suffixes=False)
+
+
+def split_model_flags_and_thinking(
+    model_id: str | None,
+) -> tuple[str, dict[str, bool], list[str], str | None]:
+    """剥离模型名后缀形式的能力开关与强制思考强度，返回 (基础模型名, 开关覆盖, 命中说明, 思考强度)。"""
+    raw, overrides, hits, forced_thinking, _, _ = split_model_flags_and_options(
+        model_id
+    )
     return raw, overrides, hits, forced_thinking
 
 
@@ -756,9 +1127,14 @@ def resolve_flags(
             return fallback
         return value
 
-    base_model, suffix_overrides, suffix_hits, forced_thinking = (
-        split_model_flags_and_thinking(model_id)
-    )
+    (
+        base_model,
+        suffix_overrides,
+        suffix_hits,
+        forced_thinking,
+        img_ratio,
+        img_size,
+    ) = split_model_flags_and_options(model_id)
 
     flags = EnhancementFlags(
         anti_truncation=bool(at_cfg.get("enabled", True)),
@@ -770,6 +1146,8 @@ def resolve_flags(
         chunk_delay_ms=max(0, _int(fs_cfg.get("chunk_delay_ms"), 0)),
         model_hint=base_model,
         forced_thinking_level=forced_thinking,
+        image_aspect_ratio=img_ratio,
+        image_size=img_size,
     )
     if suffix_hits:
         flags.sources.append("suffix:" + ",".join(suffix_hits))
@@ -806,6 +1184,10 @@ def resolve_flags(
         flags.fake_stream = False
         if not flags.explicit_anti_truncation:
             flags.anti_truncation = False
+
+    if not supports_anti_truncation(base_model):
+        flags.anti_truncation = False
+        flags.explicit_anti_truncation = False
 
     return flags
 

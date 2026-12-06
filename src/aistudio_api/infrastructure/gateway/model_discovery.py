@@ -87,11 +87,15 @@ _FALLBACK_MODELS = [
         "id": "gemini-4-hydrogen",
         "displayName": "Gemini 4 Hydrogen",
         "description": "Gemini 4 Hydrogen flagship model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-4-argon",
         "displayName": "Gemini 4 Argon",
         "description": "Gemini 4 Argon Pro flagship model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
         "paid": True,
         "accessModes": [3],
     },
@@ -99,6 +103,8 @@ _FALLBACK_MODELS = [
         "id": "gemini-4-neon",
         "displayName": "Gemini 4 Neon",
         "description": "Gemini 4 Neon Pro flagship model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
         "paid": True,
         "accessModes": [3],
     },
@@ -106,86 +112,120 @@ _FALLBACK_MODELS = [
         "id": "gemini-3.8-flash",
         "displayName": "Gemini 3.8 Flash",
         "description": "Latest Gemini 3.8 Flash model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-3.7-flash",
         "displayName": "Gemini 3.7 Flash",
         "description": "Gemini 3.7 Flash default text model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-3.5-flash-lite",
         "displayName": "Gemini 3.5 Flash Lite",
         "description": "Ultra fast and lightweight model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-3.1-pro-preview",
         "displayName": "Gemini 3.1 Pro Preview",
         "description": "Pro capabilities with complex reasoning",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-3.6-flash",
         "displayName": "Gemini 3.6 Flash",
         "description": "High throughput flash model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-3.5-flash",
         "displayName": "Gemini 3.5 Flash",
         "description": "Balanced high-performance flash model",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-3.1-flash-image",
         "displayName": "Nano Banana 2",
         "description": "Image generation and multimodal editing",
+        "inputTokenLimit": 65536,
+        "outputTokenLimit": 32768,
     },
     {
         "id": "gemini-3-pro-image",
         "displayName": "Nano Banana Pro",
         "description": "High-fidelity multimodal generation",
+        "inputTokenLimit": 65536,
+        "outputTokenLimit": 32768,
     },
     {
         "id": "gemma-4-31b-it",
         "displayName": "Gemma 4 31B IT",
         "description": "Open weights flagship text model",
+        "inputTokenLimit": 262144,
+        "outputTokenLimit": 8192,
     },
     {
         "id": "gemma-4-26b-a4b-it",
         "displayName": "Gemma 4 26B A4B IT",
         "description": "Open weights instruction tuned model",
+        "inputTokenLimit": 262144,
+        "outputTokenLimit": 8192,
     },
     {
         "id": "veo-3.1-generate-preview",
         "displayName": "Veo 3.1",
         "description": "Video generation preview model",
+        "inputTokenLimit": 1024,
+        "outputTokenLimit": 8192,
     },
     {
         "id": "gemini-pro-latest",
         "displayName": "Gemini Pro Latest",
         "description": "Latest stable Gemini Pro alias",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-flash-latest",
         "displayName": "Gemini Flash Latest",
         "description": "Latest stable Gemini Flash alias",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-flash-lite-latest",
         "displayName": "Gemini Flash-Lite Latest",
         "description": "Latest stable Gemini Flash Lite alias",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-3.8-flash-tts",
         "displayName": "Gemini 3.8 Flash TTS",
         "description": "Text to speech audio generation model",
+        "inputTokenLimit": 8192,
+        "outputTokenLimit": 16384,
     },
     {
         "id": "gemini-2.5-flash-preview-tts",
         "displayName": "Gemini 2.5 Flash Preview TTS",
         "description": "Gemini 2.5 TTS voice synthesis model",
+        "inputTokenLimit": 8192,
+        "outputTokenLimit": 16384,
     },
     {
         "id": "gemini-omni-1.1-flash",
         "displayName": "Gemini Omni 1.1 Flash",
         "description": "Omni multimodal text and video generation model",
+        "inputTokenLimit": 131072,
+        "outputTokenLimit": 65536,
     },
     {
         "id": "gemini-decision-1",
@@ -962,6 +1002,17 @@ class ModelDiscoveryService:
                 or "lyria" in model_id
                 or "tts" in model_id
             )
+
+            from aistudio_api.infrastructure.gateway.model_defaults import (
+                resolve_model_token_limits,
+            )
+
+            default_in_limit, default_out_limit = resolve_model_token_limits(model_id)
+            norm_in_limit = int(input_token_limit) if int(input_token_limit) > 0 else default_in_limit
+            if is_image and "nano-banana-2.1" not in model_id.lower() and norm_in_limit > default_in_limit:
+                # MakerSuite 对生图模型强制限制输入上限（例如 65,536），同步对齐以避免客户端超限报 400
+                norm_in_limit = default_in_limit
+            norm_out_limit = int(output_token_limit) if int(output_token_limit) > 0 else default_out_limit
             category = "flagship"
             if "createDecision" in supported_methods or "decision" in model_id:
                 category = "decision"
@@ -984,8 +1035,8 @@ class ModelDiscoveryService:
                     "displayName": display_name,
                     "description": description,
                     "category": category,
-                    "inputTokenLimit": int(input_token_limit),
-                    "outputTokenLimit": int(output_token_limit),
+                    "inputTokenLimit": norm_in_limit,
+                    "outputTokenLimit": norm_out_limit,
                     "supportedGenerationMethods": supported_methods
                     or [
                         "generateContent",

@@ -601,12 +601,26 @@ def _normalize_gemini_image_config(
             return {}
         raise ValueError("generationConfig.imageConfig must be an object")
 
-    aspect_ratio = value.get("aspectRatio")
-    image_size = value.get("imageSize")
-    if isinstance(aspect_ratio, str) and not aspect_ratio.strip():
-        aspect_ratio = None
+    aspect_ratio = value.get("aspectRatio", value.get("aspect_ratio"))
+    image_size = value.get("imageSize", value.get("image_size"))
+    if isinstance(aspect_ratio, str):
+        stripped_ratio = aspect_ratio.strip()
+        aspect_ratio = (
+            None
+            if not stripped_ratio or stripped_ratio.lower() in ("auto", "default", "自动")
+            else stripped_ratio
+        )
     if isinstance(image_size, str):
-        image_size = image_size.strip() or None
+        stripped_size = image_size.strip()
+        lower_size = stripped_size.lower()
+        if not stripped_size or lower_size in ("auto", "default", "自动"):
+            image_size = None
+        elif lower_size in ("512", "512px", "0.5k"):
+            image_size = "512"
+        elif lower_size in ("1k", "2k", "4k"):
+            image_size = lower_size.upper()
+        else:
+            image_size = stripped_size
     person_generation = value.get("personGeneration")
     if person_generation not in (None, "") and not drop_unsupported:
         raise ValueError(

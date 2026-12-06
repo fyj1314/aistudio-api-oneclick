@@ -335,11 +335,24 @@ export interface ModelQuotaAccountDetail {
   cooldown: number
 }
 
+export interface ImageModelDefaults {
+  aspect_ratio: string
+  image_size: string
+}
+
+export interface ImageModelCapabilities {
+  is_image: boolean
+  aspect_ratios: string[]
+  resolutions: string[]
+}
+
 export interface ModelCatalogConfig {
   disabled_categories: string[]
   disabled_models: string[]
   disabled_variants: Record<string, string[]>
   enabled_thinking_variants: Record<string, Record<string, string[]>>
+  image_defaults?: Record<string, { aspect_ratio?: string; image_size?: string }>
+  enabled_image_variants?: Record<string, Record<string, string[]>>
 }
 
 export interface ModelCategoryInfo {
@@ -356,12 +369,17 @@ export interface ModelQuotaCatalogState {
   model_enabled: boolean
   variants_enabled: Record<string, boolean>
   thinking_enabled: Record<string, string[]>
+  image_default?: ImageModelDefaults | null
+  image_variants_enabled?: Record<string, string[]> | null
 }
 
 export interface ModelQuotaCard {
   id: string
   displayName: string
   chat: boolean
+  is_image?: boolean
+  supports_anti_truncation?: boolean
+  image_capabilities?: ImageModelCapabilities | null
   category?: string
   category_label?: string
   is_4n?: boolean

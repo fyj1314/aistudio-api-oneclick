@@ -367,13 +367,14 @@ async def test_client_lists_all_models_while_dashboard_shows_base_names(monkeypa
         resp = await client.get("/v1/models")
         assert resp.status_code == 200
         ids = [item["id"] for item in resp.json()["data"]]
-        # 27 个基础模型 × 3（流式 + 假流式 + 抗截断）= 81 条，不列裸原名，不被 60 条截断
-        assert len(ids) == 27 * 3
+        # 26 个支持抗截断的模型 × 3 + 1 个图片模型 × 2（去掉 -抗截断）= 80 条，不列裸原名
+        assert len(ids) == 26 * 3 + 2
         assert "gemini-chat-24" not in ids
         assert "gemini-chat-24-流式" in ids
         assert "gemini-3.1-flash-image" not in ids
         assert "gemini-3.1-flash-image-流式" in ids
         assert "gemini-3.1-flash-image-假流式" in ids
+        assert "gemini-3.1-flash-image-抗截断" not in ids
         assert "deep-research-preview-04-2026" not in ids
         assert "deep-research-preview-04-2026-抗截断" in ids
 
@@ -386,3 +387,53 @@ async def test_client_lists_all_models_while_dashboard_shows_base_names(monkeypa
         not any(mid.endswith(s) for s in ("-流式", "-假流式", "-抗截断"))
         for mid in quota_ids
     )
+
+
+@pytest.mark.asyncio
+async def test_models_report_accurate_input_and_output_token_limits(monkeypatch):
+    from aistudio_api.infrastructure.gateway.model_discovery import (
+        ModelDiscoveryService,
+        model_discovery,
+    )
+
+    monkeypatch.setattr(settings, "api_keys", frozenset())
+    svc = ModelDiscoveryService()
+    parsed = svc._parse_raw_models(
+        [
+            [
+                # 上游返回 131072，但 MakerSuite 实际限制 65536：必须钳制到 65536
+                ["models/gemini-3.1-flash-image", None, "001", "Nano Banana 2", "", 131072, 32768, ["generateContent"]],
+                # 上游未返回上限（0）：回落到对应模型族的真实上限
+                ["models/gemini-3-pro-image", None, "001", "Nano Banana Pro", "", 0, 0, ["generateContent"]],
+                ["models/gemini-4-hydrogen", None, "001", "Gemini 4 Hydrogen", "", 0, 0, ["generateContent"]],
+                ["models/gemma-4-31b-it", None, "001", "Gemma 4 31B IT", "", 0, 0, ["generateContent"]],
+                ["models/gemini-3.8-flash-tts", None, "001", "Gemini 3.8 Flash TTS", "", 0, 0, ["generateContent"]],
+            ]
+        ]
+    )
+    by_id = {m["id"]: m for m in parsed}
+    assert by_id["gemini-3.1-flash-image"]["inputTokenLimit"] == 65536
+    assert by_id["gemini-3.1-flash-image"]["outputTokenLimit"] == 32768
+    assert by_id["gemini-3-pro-image"]["inputTokenLimit"] == 65536
+    assert by_id["gemini-3-pro-image"]["outputTokenLimit"] == 32768
+    assert by_id["gemini-4-hydrogen"]["inputTokenLimit"] == 1048576
+    assert by_id["gemini-4-hydrogen"]["outputTokenLimit"] == 65536
+    assert by_id["gemma-4-31b-it"]["inputTokenLimit"] == 262144
+    assert by_id["gemma-4-31b-it"]["outputTokenLimit"] == 8192
+    assert by_id["gemini-3.8-flash-tts"]["inputTokenLimit"] == 8192
+    assert by_id["gemini-3.8-flash-tts"]["outputTokenLimit"] == 16384
+
+    monkeypatch.setattr(model_discovery, "_cached_models", parsed)
+    monkeypatch.setattr(model_discovery, "_last_fetched_at", 1e12)
+    monkeypatch.setattr(model_discovery, "_is_fallback", False)
+
+    async with _build_client() as client:
+        v1beta = {m["name"]: m for m in (await client.get("/v1beta/models")).json()["models"]}
+        assert v1beta["models/gemini-3.1-flash-image-流式"]["inputTokenLimit"] == 65536
+        assert v1beta["models/gemini-3.1-flash-image-流式"]["outputTokenLimit"] == 32768
+        assert v1beta["models/gemini-4-hydrogen-流式"]["inputTokenLimit"] == 1048576
+        assert v1beta["models/gemini-4-hydrogen-流式"]["outputTokenLimit"] == 65536
+
+        v1 = {m["id"]: m for m in (await client.get("/v1/models")).json()["data"]}
+        assert v1["gemini-3.1-flash-image-流式"]["context_length"] == 65536
+        assert v1["gemini-3.1-flash-image-流式"]["max_output_tokens"] == 32768
