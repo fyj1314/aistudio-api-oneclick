@@ -299,10 +299,10 @@ async def lifespan(_app: FastAPI):
             await asyncio.sleep(sleep_for)
 
     tier_task = asyncio.create_task(_auto_refresh_tiers())
-    # Cookie 轮换由 _cookie_rotation_loop 负责（含代际校验与探活），
-    # 手动续期/状态展示走 application.cookie_keepalive。
-    rotate_task = asyncio.create_task(_cookie_rotation_loop())
-    # 后台保活循环：启动后立即对已有账号续期/自检，之后按配置间隔定期续期
+    # 停用 Python 后端直连 accounts.google.com/RotateCookies 的独立轮换循环，
+    # 避免 Python httpx TLS + 伪造 Firefox UA 与真实浏览器争抢轮换 PSIDTS 触发 Google 风控登出。
+    rotate_task = None
+    # 后台保活循环：当真实浏览器扩展在线时仅被动同步本地 Cookie，不再主动高频探测 Google
     from aistudio_api.application.cookie_keepalive import (
         keepalive_loop,
         silent_browser_keepalive_loop,

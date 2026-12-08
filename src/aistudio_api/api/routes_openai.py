@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -163,6 +164,40 @@ EMPTY_FALLBACK_TEXT = (
 
 _EMPTY_RECOVERY_ROUNDS = 2
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 1.0
+_STREAM_IDLE_TIMEOUT_SECONDS = 180.0
+
+
+def _effective_stream_idle_timeout_seconds() -> float:
+    """流式/假流式上游无响应超时阈值（秒），超时后主动中断并通知前端停止等待。"""
+    raw = os.getenv("AISTUDIO_STREAM_IDLE_TIMEOUT")
+    if raw is not None and raw.strip():
+        try:
+            val = float(raw.strip())
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return _STREAM_IDLE_TIMEOUT_SECONDS
+
+
+def _format_stream_failure_notice(
+    exc: Exception,
+    body: dict[str, Any],
+    *,
+    has_prefix: bool = False,
+) -> str:
+    err = body.get("error") if isinstance(body, dict) else {}
+    msg = str(err.get("message") or exc or "上游响应异常").strip() if isinstance(err, dict) else str(exc)
+    lowered = msg.lower()
+    is_timeout = (
+        isinstance(exc, TimeoutError)
+        or "timeout" in lowered
+        or "timed out" in lowered
+        or "超时" in msg
+    )
+    tag = "[超时中断提醒]" if is_timeout else "[调用中断提醒]"
+    prefix = "\n\n" if has_prefix else ""
+    return f"{prefix}{tag} {msg}"
 
 
 def _effective_empty_recovery_rounds() -> int:
@@ -242,6 +277,8 @@ def _build_stream_response(
         client_disconnected = False
         sse_iter = _sse_json(gemini_response)
         pending_next: asyncio.Task[dict[str, Any]] | None = None
+        idle_timeout = _effective_stream_idle_timeout_seconds()
+        last_activity = time.monotonic()
         try:
             while True:
                 if pending_next is None:
@@ -253,6 +290,11 @@ def _build_stream_response(
                     if request is not None and await request.is_disconnected():
                         client_disconnected = True
                         break
+                    if time.monotonic() - last_activity >= idle_timeout:
+                        stream_failure = TimeoutError(
+                            f"模型响应超时（超过 {int(idle_timeout)} 秒未收到上游数据），已主动中断本次调用，请重试。"
+                        )
+                        break
                     # 对齐 uncut-bridge：每秒发送空 JSON 增量保持客户端计时与连接活跃，同时 1s 内感知停止/重生成
                     yield _keepalive_sse()
                     continue
@@ -262,6 +304,7 @@ def _build_stream_response(
                     event = task.result()
                 except StopAsyncIteration:
                     break
+                last_activity = time.monotonic()
                 if "error" in event:
                     err = (
                         event.get("error")
@@ -313,18 +356,37 @@ def _build_stream_response(
                 method="POST",
                 status=status,
                 message=str(stream_failure),
-                code="stream_error",
+                code="timeout_error" if isinstance(stream_failure, TimeoutError) else "stream_error",
                 exc=stream_failure,
                 source="openai_stream",
             )
             _status, body = openai_error_payload(stream_failure)
             body["error"]["error_id"] = _err["id"]
+            notice = _format_stream_failure_notice(
+                stream_failure, body, has_prefix=True
+            )
+            async for chunk in emit({"content": notice}):
+                yield chunk
+            yield _sse(
+                make_chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=requested_model,
+                    delta={},
+                    finish_reason="stop",
+                )
+            )
             yield "data: " + json.dumps(body, ensure_ascii=False) + "\n\n"
             yield "data: [DONE]\n\n"
             return
 
-        # 上游 0 正文（安全拦截 / 空候选 / 首包即错误）时，先改用非流式重试拿真实内容。
-        if visible_chunks == 0 and recover_empty is not None:
+        # 上游 0 正文（安全拦截 / 空候选 / 首包即错误）时，先改用非流式重试拿真实内容；
+        # 若已超时则不再二次阻塞等待，直接向前端报告超时中断。
+        if (
+            visible_chunks == 0
+            and recover_empty is not None
+            and not isinstance(stream_failure, TimeoutError)
+        ):
             logger.warning(
                 "上游流式返回空内容(finish=%s, error=%s)，切换非流式补偿重试",
                 finish_reason,
@@ -348,7 +410,7 @@ def _build_stream_response(
                 finish_reason = "stop"
 
         if visible_chunks == 0 and stream_failure is not None:
-            # 补偿也没救回来：把真实错误推给客户端，方便定位（空候选不算错误）。
+            # 补偿也没救回来（或超时中断）：同时输出可读提示与标准 error 帧，确保酒馆等客户端立刻停止等待并显示提醒。
             from aistudio_api.infrastructure.utils.error_log import record_error
 
             logger.warning("OpenAI 流式转发异常(补偿失败): %s", stream_failure)
@@ -358,12 +420,26 @@ def _build_stream_response(
                 method="POST",
                 status=status,
                 message=str(stream_failure),
-                code="stream_error",
+                code="timeout_error" if isinstance(stream_failure, TimeoutError) else "stream_error",
                 exc=stream_failure,
                 source="openai_stream",
             )
             _status, body = openai_error_payload(stream_failure)
             body["error"]["error_id"] = _err["id"]
+            notice = _format_stream_failure_notice(
+                stream_failure, body, has_prefix=False
+            )
+            async for chunk in emit({"content": notice}):
+                yield chunk
+            yield _sse(
+                make_chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=requested_model,
+                    delta={},
+                    finish_reason="stop",
+                )
+            )
             yield "data: " + json.dumps(body, ensure_ascii=False) + "\n\n"
             yield "data: [DONE]\n\n"
             return
@@ -471,6 +547,9 @@ async def _fake_stream_response(
 
     async def event_stream() -> AsyncGenerator[str, None]:
         role_sent = False
+        idle_timeout = _effective_stream_idle_timeout_seconds()
+        started_mono = time.monotonic()
+        timed_out_exc: TimeoutError | None = None
         try:
             while not gen_task.done():
                 await asyncio.wait(
@@ -479,6 +558,12 @@ async def _fake_stream_response(
                 if not gen_task.done():
                     if request is not None and await request.is_disconnected():
                         return
+                    if time.monotonic() - started_mono >= idle_timeout:
+                        timed_out_exc = TimeoutError(
+                            f"模型响应超时（超过 {int(idle_timeout)} 秒未返回结果），已主动中断本次调用，请重试。"
+                        )
+                        await _close_generation_task(gen_task)
+                        break
                     yield _sse(
                         make_chunk(
                             chunk_id=chunk_id,
@@ -493,6 +578,8 @@ async def _fake_stream_response(
                     )
                     role_sent = True
             try:
+                if timed_out_exc is not None:
+                    raise timed_out_exc
                 resp = await gen_task
                 content = gemini_response_to_openai(
                     resp, requested_model=requested_model
@@ -515,6 +602,30 @@ async def _fake_stream_response(
                 )
                 if isinstance(body, dict) and isinstance(body.get("error"), dict):
                     body["error"]["error_id"] = _err["id"]
+                notice = _format_stream_failure_notice(exc, body, has_prefix=False)
+                delta = (
+                    {"role": "assistant", "content": notice}
+                    if not role_sent
+                    else {"content": notice}
+                )
+                role_sent = True
+                yield _sse(
+                    make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=requested_model,
+                        delta=delta,
+                    )
+                )
+                yield _sse(
+                    make_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=requested_model,
+                        delta={},
+                        finish_reason="stop",
+                    )
+                )
                 yield _sse(body)
                 yield "data: [DONE]\n\n"
                 return

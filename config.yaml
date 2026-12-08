@@ -45,8 +45,11 @@ model_aliases:
     claude-sonnet-4: gemini-4-argon
 cookie_keepalive:
   enabled: true
-  interval_minutes: 5
+  interval_minutes: 60
   refresh_on_expired: true
+  browser_mode: off
+  browser_interval_minutes: 60
+  extension_interval_minutes: 30
 enhancements:
   anti_truncation:
     enabled: true

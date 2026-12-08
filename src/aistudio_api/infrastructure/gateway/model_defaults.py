@@ -1457,13 +1457,13 @@ def get_configured_cookie_keepalive(
     """
     default_cfg: dict[str, object] = {
         "enabled": True,
-        "interval_minutes": 5,
+        "interval_minutes": 60,
         "refresh_on_expired": True,
-        # 静默浏览器刷新：hidden=屏幕外窗口（默认可拿到新凭据）/ headless=无头 / off=关闭
-        "browser_mode": "hidden",
-        "browser_interval_minutes": 10,
-        # 浏览器扩展推送 Cookie 的间隔（分钟），扩展会从网关读取这个值
-        "extension_interval_minutes": 5,
+        # 静默浏览器刷新：默认 off（由扩展被动监听 Cookie 变更同步，避免定时建/关标签页触发 Google 风控）
+        "browser_mode": "off",
+        "browser_interval_minutes": 60,
+        # 浏览器扩展被动读取本地 Cookie 推送间隔（分钟，纯本地读取，不主动请求 Google）
+        "extension_interval_minutes": 30,
     }
     config = _load_yaml_config(_resolve_config_path(config_path))
     raw = config.get("cookie_keepalive")

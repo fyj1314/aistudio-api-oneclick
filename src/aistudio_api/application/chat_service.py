@@ -930,6 +930,11 @@ def normalize_gemini_request(
                     )
                 )
         contents.append(AistudioContent(role=role, parts=parts))
+    # Google MakerSuite 禁止请求以 model 轮次结尾；若客户端重试/续写末尾为 model，自动补一条轻量 user 轮次。
+    if contents and (contents[-1].role or "").strip().lower() == "model":
+        contents.append(
+            AistudioContent(role="user", parts=[AistudioPart(text="请继续。")])
+        )
     system_instruction = None
     if req.systemInstruction is not None:
         system_instruction = AistudioContent(

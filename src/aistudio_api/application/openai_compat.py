@@ -595,6 +595,15 @@ def openai_request_to_gemini(
         else:
             merged.append(content)
 
+    # Google MakerSuite 严格禁止请求以 model 轮次结尾（否则报 HTTP 400:
+    # "Requests ending with a model turn are not supported."）。
+    # 当酒馆等客户端发起重试、继续生成或带 assistant 预填充时，末尾往往是 model，
+    # 自动补一条轻量 user 续写轮次即可兼容。
+    if merged and merged[-1].role == "model":
+        merged.append(
+            GeminiContent(role="user", parts=[GeminiPart(text="请继续。")])
+        )
+
     generation: dict[str, Any] = {}
     if isinstance(payload.get("temperature"), (int, float)):
         generation["temperature"] = float(payload["temperature"])
@@ -949,6 +958,9 @@ def openai_error_payload(exc: Exception) -> tuple[int, dict[str, Any]]:
             message = str(detail.get("message") or detail)
         elif detail is not None:
             message = str(detail)
+    elif isinstance(exc, TimeoutError):
+        status_code = 504
+        message = str(exc) or "Upstream model response timed out."
     else:
         status_code, message, _ = classify_gemini_error_payload(exc)
 

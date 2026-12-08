@@ -27,7 +27,7 @@ logger = get_logger("cookie.keepalive")
 
 _MAX_ERRORS = 20
 _LAST_BROWSER: dict[str, float] = {}
-_BROWSER_COOLDOWN = 60.0  # 扩展刷新很轻量，同账号 1 分钟内最多触发一次
+_BROWSER_COOLDOWN = 600.0  # 同账号/会话 10 分钟内最多触发一次扩展刷新
 _state: dict[str, Any] = {
     "running": False,
     "running_since": None,
@@ -303,9 +303,10 @@ async def refresh_all(
             if (acc.id in only_ids if only_ids else acc.enabled)
             and (force or not getattr(acc, "needs_verification", False))
         ]
-        # 优先走真实浏览器扩展无感知刷新（只更新号池已有账号）
+        # 优先走真实浏览器扩展被动读取同步（只更新号池已有账号，不主动高频请求 Google）
         ext_covered_ids: set[str] = set()
-        if targets and extension_bridge.is_connected():
+        ext_online = extension_bridge.is_connected()
+        if targets and ext_online:
             ext_res = await extension_bridge.request_refresh(
                 force_tab=(reason == "manual" or force),
                 reason=f"batch_{reason}",
@@ -326,8 +327,21 @@ async def refresh_all(
                                 "error": None,
                             }
 
+        # 自动保活/启动自检期间若扩展在线，严禁再用 Python httpx 直连 accounts.google.com/RotateCookies
+        # （避免与真实浏览器跨 TLS/UA 争抢轮换 PSIDTS 触发 Google 风控登出）。
+        skip_direct_rotation = ext_online and not force and reason in ("keepalive", "startup")
         for acc in targets:
             if acc.id in ext_covered_ids:
+                continue
+            if skip_direct_rotation:
+                results[acc.id] = {
+                    "ok": True,
+                    "status": 200,
+                    "changed": False,
+                    "updated": [],
+                    "note": "扩展在线，跳过 Python 直连 RotateCookies（避免跨设备风控）",
+                    "error": None,
+                }
                 continue
             try:
                 results[acc.id] = await refresh_account(
@@ -426,6 +440,13 @@ async def bootstrap_browser_cookies_on_startup() -> dict[str, Any]:
             timeout=15.0,
         )
         synced_from_browser = int(ext_res.get("updated_count") or 0)
+        # 扩展在线时只读浏览器已有 Cookie，不再用 Python httpx 直连 RotateCookies/aistudio
+        return {
+            "ok": True,
+            "synced_from_browser": synced_from_browser,
+            "refreshed": 0,
+            "refresh_result": {"ok": True, "results": {}},
+        }
 
     # 对当前启用的账号做一次轻量续期（按 anchor 去重，避免子账号重复请求）
     accounts = [

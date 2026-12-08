@@ -913,62 +913,77 @@ async def handle_attempt_exception(
         if not has_yielded_data and account_svc is not None and active_acc is not None:
             # 遇到 401 时先探活会话并尝试轮换滚动 Cookie，若拿到新 PSIDTS 则原地重试
             try:
-                from aistudio_api.infrastructure.account.cookie_parser import (
-                    load_cookies_from_auth_file,
-                    probe_aistudio_session,
+                from aistudio_api.infrastructure.browser import (
+                    extension_bridge,
                 )
 
-                auth_path = account_svc.get_account_auth_path(active_acc.id)
-                cdict = load_cookies_from_auth_file(auth_path) if auth_path else {}
-                if cdict:
-                    alive, _ = await probe_aistudio_session(cdict)
-                    if not _is_request_generation_current(request_ctx):
-                        return True
-                    if alive and hasattr(account_svc, "rotate_account_cookies"):
-                        session = (
-                            runtime_state.client.session
-                            if runtime_state.client
-                            else None
-                        )
-                        rot_res = await account_svc.rotate_account_cookies(
-                            active_acc.id, session
-                        )
-                        if rot_res.get(
-                            "stale"
-                        ) is True or not _is_request_generation_current(request_ctx):
-                            return True
-                        if rot_res.get("ok") and _allow_401_refresh(active_acc.id):
-                            logger.info(
-                                "账号 %s 触发 401 后完成 Cookie 轮换(updated=%s)，原地重试",
-                                active_acc.id,
-                                rot_res.get("updated"),
-                            )
-                            return True
-                    # 401 时统一走真实浏览器扩展无感知刷新（同号 10 分钟限流，不启 Playwright）
-                    if _allow_browser_refresh(active_acc.id):
-                        from aistudio_api.infrastructure.browser import (
-                            extension_bridge,
-                        )
+                ext_connected = extension_bridge.is_connected()
+                # 按浏览器会话组（cookie_id）限流：同一浏览器下的多个子账号共享一份登录态，
+                # 避免 401 时短短几秒内对同一个浏览器连发多次刷新指令触发 Google 风控。
+                session_throttle_key = str(
+                    getattr(active_acc, "cookie_id", None) or active_acc.id
+                )
 
+                if ext_connected:
+                    if _allow_browser_refresh(session_throttle_key):
                         br = await extension_bridge.request_refresh(
                             account_id=active_acc.id,
-                            force_tab=True,
+                            force_tab=False,
                             reason="401_recovery",
                             timeout=15.0,
                         )
-                        if br.get("ok") and not br.get("needs_login"):
+                        changed_cnt = int(
+                            br.get("changed_count")
+                            if br.get("changed_count") is not None
+                            else (br.get("changed") or 0)
+                        )
+                        if br.get("ok") and not br.get("needs_login") and changed_cnt > 0:
                             logger.info(
-                                "账号 %s 触发 401 后扩展刷新成功（更新 %s 个账号），原地重试",
+                                "账号 %s 触发 401 后扩展同步到新 Cookie（变更 %d 个账号），原地重试",
                                 active_acc.id,
-                                br.get("updated_count"),
+                                changed_cnt,
                             )
                             return True
                         logger.warning(
-                            "账号 %s 扩展刷新未成功: needs_login=%s, error=%s",
+                            "账号 %s 扩展同步未获得新 Cookie（不再原地死循环重试）: ok=%s, changed=%d, needs_login=%s, error=%s",
                             active_acc.id,
+                            br.get("ok"),
+                            changed_cnt,
                             br.get("needs_login"),
                             br.get("error"),
                         )
+                else:
+                    from aistudio_api.infrastructure.account.cookie_parser import (
+                        load_cookies_from_auth_file,
+                        probe_aistudio_session,
+                    )
+
+                    auth_path = account_svc.get_account_auth_path(active_acc.id)
+                    cdict = load_cookies_from_auth_file(auth_path) if auth_path else {}
+                    if cdict:
+                        alive, _ = await probe_aistudio_session(cdict)
+                        if not _is_request_generation_current(request_ctx):
+                            return True
+                        if alive and hasattr(account_svc, "rotate_account_cookies"):
+                            session = (
+                                runtime_state.client.session
+                                if runtime_state.client
+                                else None
+                            )
+                            rot_res = await account_svc.rotate_account_cookies(
+                                active_acc.id, session
+                            )
+                            if rot_res.get(
+                                "stale"
+                            ) is True or not _is_request_generation_current(request_ctx):
+                                return True
+                            if rot_res.get("ok") and _allow_401_refresh(session_throttle_key):
+                                logger.info(
+                                    "账号 %s 触发 401 后完成 Cookie 轮换(updated=%s)，原地重试",
+                                    active_acc.id,
+                                    rot_res.get("updated"),
+                                )
+                                return True
             except Exception as rot_err:
                 logger.debug("401 Cookie 轮换/浏览器刷新异常: %s", rot_err)
 

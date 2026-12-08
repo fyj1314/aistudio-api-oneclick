@@ -12,8 +12,8 @@ const TARGET_PG_REFRESH_URL = 'https://aistudio.google.com/prompts/new_chat?temp
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8080'
 const ALARM_SYNC = 'aistudio-pg-periodic-sync'
 const ALARM_KEEPALIVE = 'aistudio-pg-bridge-keepalive'
-const DEFAULT_INTERVAL_MINUTES = 5
-const EXTENSION_VERSION = '2.1.0'
+const DEFAULT_INTERVAL_MINUTES = 30
+const EXTENSION_VERSION = '2.1.1'
 
 let pollLoopRunning = false
 let changeTimer = null
@@ -454,57 +454,34 @@ async function performSilentPgRefresh({ forceTab = false, reason = 'refresh', re
   if (refreshingNow) {
     return pushCookiesToGateway(reason, requestId)
   }
+  // 被动保活 / 定时同步 / 401 恢复时，不主动向 Google 发 fetch，也不在后台新建/关闭标签页，
+  // 仅读取浏览器当前已有的本地 Cookie 同步给网关（0 次额外请求 Google，避免触发风控登出）。
+  if (!forceTab) {
+    return pushCookiesToGateway(reason, requestId)
+  }
   refreshingNow = true
   try {
-    const beforeItems = await collectGooglePgCookies()
-    const beforePsidts = (beforeItems.find((c) => c.name === '__Secure-1PSIDTS') || {}).value || ''
-
-    let fetchLooksLoggedOut = false
+    let tempTabId = null
     try {
-      const resp = await fetch(TARGET_PG_REFRESH_URL, {
-        method: 'GET',
-        credentials: 'include',
-        cache: 'no-store',
-        redirect: 'follow',
-      })
-      if (resp.url && resp.url.includes('accounts.google.com')) {
-        fetchLooksLoggedOut = true
+      const existingTabs = await chrome.tabs.query({ url: 'https://aistudio.google.com/*' })
+      if (existingTabs && existingTabs.length > 0) {
+        const targetTab = existingTabs[0]
+        await chrome.tabs.reload(targetTab.id)
+        await waitForTabComplete(targetTab.id, 18000)
+      } else {
+        const created = await chrome.tabs.create({
+          url: TARGET_PG_REFRESH_URL,
+          active: false,
+        })
+        tempTabId = created.id
+        await waitForTabComplete(tempTabId, 18000)
       }
+      await sleep(2200)
     } catch (err) {
-      console.warn('[pg-cookie-sync] 后台 fetch PG 异常', err)
-    }
-
-    await sleep(600)
-    const afterFetchItems = await collectGooglePgCookies()
-    const afterFetchPsidts =
-      (afterFetchItems.find((c) => c.name === '__Secure-1PSIDTS') || {}).value || ''
-
-    const psidtsRotated = Boolean(afterFetchPsidts && afterFetchPsidts !== beforePsidts)
-    const needTabRefresh = !fetchLooksLoggedOut && (forceTab || !psidtsRotated)
-
-    if (needTabRefresh) {
-      let tempTabId = null
-      try {
-        const existingTabs = await chrome.tabs.query({ url: 'https://aistudio.google.com/*' })
-        if (existingTabs && existingTabs.length > 0) {
-          const targetTab = existingTabs[0]
-          await chrome.tabs.reload(targetTab.id)
-          await waitForTabComplete(targetTab.id, 18000)
-        } else {
-          const created = await chrome.tabs.create({
-            url: TARGET_PG_REFRESH_URL,
-            active: false,
-          })
-          tempTabId = created.id
-          await waitForTabComplete(tempTabId, 18000)
-        }
-        await sleep(2200)
-      } catch (err) {
-        console.warn('[pg-cookie-sync] 标签页刷新异常', err)
-      } finally {
-        if (tempTabId !== null) {
-          chrome.tabs.remove(tempTabId).catch(() => {})
-        }
+      console.warn('[pg-cookie-sync] 标签页刷新异常', err)
+    } finally {
+      if (tempTabId !== null) {
+        chrome.tabs.remove(tempTabId).catch(() => {})
       }
     }
 
@@ -646,7 +623,7 @@ if (chrome.cookies?.onChanged) {
     changeTimer = setTimeout(() => {
       changeTimer = null
       pushCookiesToGateway('cookie-changed')
-    }, 2500)
+    }, 5000)
   })
 }
 
@@ -660,7 +637,7 @@ if (chrome.tabs?.onUpdated) {
     tabCompleteTimer = setTimeout(() => {
       tabCompleteTimer = null
       pushCookiesToGateway('pg-tab-loaded')
-    }, 1500)
+    }, 4000)
   })
 }
 
