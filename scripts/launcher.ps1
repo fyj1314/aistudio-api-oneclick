@@ -73,12 +73,26 @@ function Write-Tag {
     Write-Host $Message
 }
 
+function Test-PythonEnvReady {
+    if (-not (Test-Path $PyExe)) { return $false }
+    try {
+        & $PyExe -c "import fastapi, httpx, pydantic, yaml, uvicorn, dotenv, tzdata, multipart" 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 function Ensure-PythonEnv {
-    if (-not (Test-Path $PyExe)) {
-        Write-Tag ".." "首次运行，正在创建 .venv 并安装 Python 依赖..." Yellow
+    if (-not (Test-PythonEnvReady)) {
+        if (Test-Path $PyExe) {
+            Write-Tag ".." "检测到 .venv 依赖不完整或环境已损坏，正在自动修复安装依赖..." Yellow
+        } else {
+            Write-Tag ".." "首次运行，正在创建 .venv 并安装 Python 依赖..." Yellow
+        }
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $SetupPs1
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $PyExe)) {
-            Write-Tag "!!" "Python 依赖安装失败，请按提示处理后重试。" Red
+        if ($LASTEXITCODE -ne 0 -or -not (Test-PythonEnvReady)) {
+            Write-Tag "!!" "Python 依赖安装失败，请按上方提示处理后重试。" Red
             return $false
         }
     }
@@ -483,6 +497,20 @@ function Start-GatewayProcess {
         }
         if ($script:ServerProc -and $script:ServerProc.HasExited) {
             Write-Tag "!!" "网关进程提前退出 (ExitCode=$($script:ServerProc.ExitCode))，请检查 $logFile" Red
+            try {
+                $diagOut = & $PyExe -c "import aistudio_api.main" 2>&1
+                if ($LASTEXITCODE -ne 0 -and $diagOut) {
+                    Write-Host ""
+                    Write-Host "─── 诊断捕获到的启动报错 ───" -ForegroundColor Yellow
+                    ($diagOut | Select-Object -Last 15) | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+                    Write-Host "────────────────────────────" -ForegroundColor Yellow
+                } elseif (Test-Path $logFile) {
+                    Write-Host ""
+                    Write-Host "─── gateway.log 末尾日志 ───" -ForegroundColor Yellow
+                    Get-Content $logFile -Tail 15 -Encoding UTF8 | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
+                    Write-Host "────────────────────────────" -ForegroundColor Yellow
+                }
+            } catch {}
             return $false
         }
     }

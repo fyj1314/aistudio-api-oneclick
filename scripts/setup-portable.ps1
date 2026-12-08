@@ -1,14 +1,17 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    一键包专用环境安装：只建 .venv + 装 Python 依赖（不碰 Go/Zig/uv）。
+    一键包专用环境安装：只建 .venv + 装 Python 依赖（不碰 Go/Zig）。
 .DESCRIPTION
-    由 start.bat 在检测不到 .venv 时自动调用；也可手动运行。
-    默认走清华 PyPI 镜像，失败自动回退官方源。
+    由 start.bat 在检测不到完整 .venv 时自动调用；也可手动运行。
+    1. 优先选用预编译 wheel 最稳的 Python 3.11 ~ 3.13；
+    2. 若本机只有 Python 3.14+（如 3.15）或未安装 Python，自动通过 uv 拉取独立 Python 3.12 建 .venv，避免触发 pydantic-core Rust 编译失败；
+    3. 已完整就绪时自动跳过，避免重复安装；安装失败时自动清理半成品 .venv。
 #>
 [CmdletBinding()]
 param(
-    [string]$Mirror = "https://pypi.tuna.tsinghua.edu.cn/simple"
+    [string]$Mirror = "https://pypi.tuna.tsinghua.edu.cn/simple",
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Continue"
@@ -17,66 +20,236 @@ try {
     $OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {}
 
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+    if ([System.Enum]::IsDefined([System.Net.SecurityProtocolType], "Tls13")) {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls13
+    }
+} catch {}
+
 $ScriptDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
 $Root = [System.IO.Path]::GetFullPath("$ScriptDir\..")
 Set-Location $Root
 
 Write-Host "[setup] 项目目录: $Root"
 
-function Find-Python {
+$VenvDir = Join-Path $Root ".venv"
+$VenvPy = Join-Path $VenvDir "Scripts\python.exe"
+$CoreCheckCode = "import fastapi, httpx, pydantic, yaml, uvicorn, dotenv, tzdata, multipart; print('deps ok')"
+
+function Test-VenvHealthy {
+    if (-not (Test-Path $VenvPy)) { return $false }
+    try {
+        $out = & $VenvPy -c $CoreCheckCode 2>$null
+        return ($LASTEXITCODE -eq 0 -and ($out -join " ") -match "deps ok")
+    } catch {
+        return $false
+    }
+}
+
+function Test-VenvPythonRunnable {
+    if (-not (Test-Path $VenvPy)) { return $false }
+    try {
+        & $VenvPy -c "import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)" 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+if (-not $Force -and (Test-VenvHealthy)) {
+    Write-Host "[setup] 检测到 .venv 依赖已完整就绪，无需重复安装。" -ForegroundColor Green
+    exit 0
+}
+
+function Sync-UvPath {
+    $extra = @(
+        "$env:USERPROFILE\.local\bin",
+        "$env:USERPROFILE\.cargo\bin",
+        "$env:LOCALAPPDATA\uv"
+    )
+    foreach ($d in $extra) {
+        if ($d -and (Test-Path $d) -and ($env:Path -notlike "*$d*")) {
+            $env:Path = "$d;$env:Path"
+        }
+    }
+}
+
+function Ensure-SystemProxyEnv {
+    foreach ($var in @("AISTUDIO_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")) {
+        $v = [System.Environment]::GetEnvironmentVariable($var)
+        if (-not [string]::IsNullOrWhiteSpace($v)) { return }
+    }
+    try {
+        $reg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+        if ($reg -and $reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
+            $raw = ([string]$reg.ProxyServer).Trim()
+            $proxyUrl = if ($raw -match "^https?://") { $raw }
+                elseif ($raw -match "https?=([^;]+)") { "http://" + $matches[1] }
+                else { "http://" + $raw }
+            $env:HTTPS_PROXY = $proxyUrl
+            $env:HTTP_PROXY = $proxyUrl
+        }
+    } catch {}
+}
+
+function Find-PreferredPython {
+    # 1. 优先通过 py launcher 查找 3.13 / 3.12 / 3.11（均提供稳定预编译 wheel）
+    $pyCmd = Get-Command "py" -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        foreach ($ver in @("-3.13", "-3.12", "-3.11")) {
+            try {
+                $exe = (& py $ver -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+                if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe.Trim())) {
+                    return @{ Exe = $exe.Trim(); Preferred = $true }
+                }
+            } catch {}
+        }
+    }
+
+    # 2. 检查 PATH 中的 python / python3 是否为 3.11 ~ 3.13
+    foreach ($cand in @("python", "python3")) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+        if (-not $cmd) { continue }
+        try {
+            $exe = (& $cmd.Source -c "import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)" 2>$null)
+            if ($LASTEXITCODE -eq 0) {
+                return @{ Exe = $cmd.Source; Preferred = $true }
+            }
+        } catch {}
+    }
+
+    # 3. 检查本机已有 uv 缓存里的独立 Python 3.12 / 3.13 / 3.11
+    foreach ($uvPyRoot in @("$env:APPDATA\uv\python", "$env:LOCALAPPDATA\uv\python")) {
+        if (-not (Test-Path $uvPyRoot)) { continue }
+        $dirs = Get-ChildItem $uvPyRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "^cpython-3\.(12|13|11)\." } |
+            Sort-Object Name -Descending
+        foreach ($d in $dirs) {
+            $candExe = Join-Path $d.FullName "python.exe"
+            if (Test-Path $candExe) {
+                return @{ Exe = $candExe; Preferred = $true }
+            }
+        }
+    }
+
+    # 4. 记录是否存在其他 3.14+ Python（如 3.15），作为最后兜底
     foreach ($cand in @("python", "py")) {
         $cmd = Get-Command $cand -ErrorAction SilentlyContinue
         if (-not $cmd) { continue }
         try {
             if ($cand -eq "py") {
-                & py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+                $exe = (& py -3 -c "import sys; print(sys.executable) if sys.version_info >= (3, 11) else sys.exit(1)" 2>$null | Select-Object -First 1)
             } else {
-                & python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+                $exe = (& $cmd.Source -c "import sys; print(sys.executable) if sys.version_info >= (3, 11) else sys.exit(1)" 2>$null | Select-Object -First 1)
             }
-            if ($LASTEXITCODE -eq 0) { return $cmd.Source }
+            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe.Trim())) {
+                return @{ Exe = $exe.Trim(); Preferred = $false }
+            }
         } catch {}
     }
+
     return $null
 }
 
-$pythonExe = Find-Python
-if (-not $pythonExe) {
-    Write-Host ""
-    Write-Host "[setup] 未找到 Python 3.11+。" -ForegroundColor Red
-    Write-Host "        请先安装 Python 3.11 或更高版本（安装时勾选 Add python.exe to PATH）：" -ForegroundColor Yellow
-    Write-Host "        https://www.python.org/downloads/windows/" -ForegroundColor Cyan
-    Write-Host "        装好后重新双击 start.bat 即可。" -ForegroundColor Yellow
-    exit 1
+function Try-CreateVenvWithUv {
+    Sync-UvPath
+    Ensure-SystemProxyEnv
+    if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
+        Write-Host "[setup] 正在自动安装轻量工具 uv 以下载独立 Python 3.12（不影响系统 Python）..." -ForegroundColor Yellow
+        foreach ($installerUrl in @(
+            "https://astral.sh/uv/install.ps1",
+            "https://ghfast.top/https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1",
+            "https://ghproxy.net/https://github.com/astral-sh/uv/releases/latest/download/uv-installer.ps1"
+        )) {
+            try {
+                $scriptBody = Invoke-RestMethod -Uri $installerUrl -TimeoutSec 25
+                if (-not [string]::IsNullOrWhiteSpace($scriptBody)) {
+                    Invoke-Expression $scriptBody | Out-Null
+                    Sync-UvPath
+                    if (Get-Command "uv" -ErrorAction SilentlyContinue) { break }
+                }
+            } catch {}
+        }
+    }
+    if (-not (Get-Command "uv" -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    Write-Host "[setup] 正在通过 uv 创建独立 Python 3.12 虚拟环境 .venv ..." -ForegroundColor Cyan
+    & uv venv $VenvDir --python 3.12 --seed
+    return ($LASTEXITCODE -eq 0 -and (Test-Path $VenvPy))
 }
-Write-Host "[setup] Python: $pythonExe"
 
-$venvPy = Join-Path $Root ".venv\Scripts\python.exe"
-if (-not (Test-Path $venvPy)) {
-    Write-Host "[setup] 正在创建虚拟环境 .venv ..."
-    & $pythonExe -m venv (Join-Path $Root ".venv")
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $venvPy)) {
-        Write-Host "[setup] 创建虚拟环境失败。" -ForegroundColor Red
-        exit 1
+$createdFreshVenv = $false
+
+# 若已有 .venv 但无法运行或属于易踩坑的 Python 3.14+/损坏半成品，先清理再重建
+if ((Test-Path $VenvDir) -and ($Force -or -not (Test-VenvPythonRunnable))) {
+    Write-Host "[setup] 检测到现有 .venv 不完整、已移动或 Python 版本过高，正在清理重建..." -ForegroundColor Yellow
+    Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+if (-not (Test-Path $VenvPy)) {
+    $pyInfo = Find-PreferredPython
+    if ($pyInfo -and $pyInfo.Preferred) {
+        Write-Host "[setup] 使用兼容 Python: $($pyInfo.Exe)"
+        Write-Host "[setup] 正在创建虚拟环境 .venv ..."
+        & $pyInfo.Exe -m venv $VenvDir
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
+            Write-Host "[setup] 创建虚拟环境失败。" -ForegroundColor Red
+            Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+            exit 1
+        }
+        $createdFreshVenv = $true
+    } else {
+        if ($pyInfo) {
+            Write-Host "[setup] 检测到本机 Python ($($pyInfo.Exe)) 为 3.14+ 新版，部分依赖易缺少预编译 wheel，优先拉取独立 Python 3.12..." -ForegroundColor Yellow
+        } else {
+            Write-Host "[setup] 未检测到 Python 3.11-3.13，尝试自动通过 uv 拉取独立 Python 3.12..." -ForegroundColor Yellow
+        }
+        if (Try-CreateVenvWithUv) {
+            $createdFreshVenv = $true
+        } elseif ($pyInfo) {
+            Write-Host "[setup] uv 拉取失败，回退使用本机 Python: $($pyInfo.Exe)" -ForegroundColor Yellow
+            & $pyInfo.Exe -m venv $VenvDir
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
+                Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+                exit 1
+            }
+            $createdFreshVenv = $true
+        } else {
+            Write-Host ""
+            Write-Host "[setup] 未找到兼容的 Python 3.11 ~ 3.13，且自动拉取失败。" -ForegroundColor Red
+            Write-Host "        请安装 Python 3.12（安装时勾选 Add python.exe to PATH）：" -ForegroundColor Yellow
+            Write-Host "        https://www.python.org/downloads/windows/" -ForegroundColor Cyan
+            Write-Host "        装好后重新双击 start.bat 即可。" -ForegroundColor Yellow
+            exit 1
+        }
     }
 }
 
-Write-Host "[setup] 正在安装依赖（首次约 1-3 分钟，走清华镜像）..."
-& $venvPy -m ensurepip --upgrade 2>$null | Out-Null
-& $venvPy -m pip install --upgrade pip --quiet --disable-pip-version-check -i $Mirror
-& $venvPy -m pip install -r (Join-Path $Root "requirements.txt") --disable-pip-version-check -i $Mirror
+Write-Host "[setup] 正在安装依赖（首次约 1-2 分钟，优先使用清华镜像预编译包）..."
+& $VenvPy -m ensurepip --upgrade 2>$null | Out-Null
+& $VenvPy -m pip install --upgrade pip --quiet --disable-pip-version-check -i $Mirror
+& $VenvPy -m pip install --prefer-binary -r (Join-Path $Root "requirements.txt") --disable-pip-version-check -i $Mirror
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[setup] 镜像安装失败，改用官方 PyPI 重试..." -ForegroundColor Yellow
-    & $venvPy -m pip install -r (Join-Path $Root "requirements.txt") --disable-pip-version-check
+    & $VenvPy -m pip install --prefer-binary -r (Join-Path $Root "requirements.txt") --disable-pip-version-check
 }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[setup] 依赖安装失败，请检查网络或代理。" -ForegroundColor Red
+    if ($createdFreshVenv) {
+        Write-Host "[setup] 正在清理未安装完成的半成品 .venv，避免下次误判已就绪..." -ForegroundColor Yellow
+        Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     exit 1
 }
 
 Write-Host "[setup] 校验运行时依赖..."
-& $venvPy -c "import fastapi, httpx, pydantic, yaml, uvicorn, tzdata; print('deps ok')"
-if ($LASTEXITCODE -ne 0) {
+if (-not (Test-VenvHealthy)) {
     Write-Host "[setup] 依赖自检失败。" -ForegroundColor Red
+    if ($createdFreshVenv) {
+        Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     exit 1
 }
 Write-Host "[setup] 完成!" -ForegroundColor Green
