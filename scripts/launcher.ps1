@@ -38,6 +38,7 @@ Set-Location $Root
 
 $PyExe = Join-Path $Root ".venv\Scripts\python.exe"
 $SetupPs1 = Join-Path $Root "scripts\setup-portable.ps1"
+$UpdaterPy = Join-Path $Root "scripts\updater.py"
 $ExtensionDir = Join-Path $Root "extension"
 $DataDir = if ($env:AISTUDIO_DATA_DIR) { $env:AISTUDIO_DATA_DIR } else { Join-Path $Root "data" }
 $PrefsPath = Join-Path $DataDir "launcher_prefs.json"
@@ -51,6 +52,8 @@ $ExtTriggerUrl = "http://127.0.0.1:$Port/pool/extension/trigger"
 $ExtBrowsersLaunchUrl = "http://127.0.0.1:$Port/pool/extension/browsers/launch"
 
 $script:ServerProc = $null
+$script:UpdateCache = $null
+$script:UpdateCheckedAt = [datetime]::MinValue
 
 function Write-Banner {
     param([string]$Subtitle = "Google PG 号池网关 · PowerShell 引导控制台")
@@ -232,12 +235,195 @@ function Test-GatewayHealth {
     }
 }
 
+function Invoke-Utf8Json {
+    param(
+        [string]$Uri,
+        [string]$Method = "Get",
+        [string]$Body = "",
+        [int]$TimeoutSec = 5
+    )
+    $params = @{
+        Uri             = $Uri
+        Method          = $Method
+        TimeoutSec      = $TimeoutSec
+        UseBasicParsing = $true
+        ErrorAction     = "Stop"
+    }
+    if ($Method -ne "Get" -and $Body -ne "") {
+        $params["ContentType"] = "application/json; charset=utf-8"
+        $params["Body"] = [System.Text.Encoding]::UTF8.GetBytes($Body)
+    }
+    $resp = Invoke-WebRequest @params
+    $text = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    return ($text | ConvertFrom-Json)
+}
+
 function Get-ExtensionLiveStatus {
     try {
-        return Invoke-RestMethod -Uri $ExtStatusUrl -Method Get -TimeoutSec 2 -ErrorAction Stop
+        return Invoke-Utf8Json -Uri $ExtStatusUrl -Method "Get" -TimeoutSec 2
     } catch {
         return $null
     }
+}
+
+function Get-UpstreamUpdateStatus {
+    param(
+        [switch]$Force,
+        [switch]$Fast
+    )
+    if (-not (Test-Path $UpdaterPy) -or -not (Test-Path $PyExe)) {
+        return $null
+    }
+    $now = Get-Date
+    if (-not $Force -and $null -ne $script:UpdateCache -and (($now - $script:UpdateCheckedAt).TotalSeconds -lt 600)) {
+        return $script:UpdateCache
+    }
+    try {
+        $argsList = @($UpdaterPy, "check", "--root", $Root, "--timeout", $(if ($Fast) { "4" } else { "10" }))
+        if ($Fast) { $argsList += "--fast" }
+        $raw = & $PyExe @argsList 2>$null
+        $joined = ($raw -join "`n").Trim()
+        if ([string]::IsNullOrWhiteSpace($joined)) {
+            return $null
+        }
+        $parsed = $joined | ConvertFrom-Json
+        if ($parsed) {
+            $script:UpdateCache = $parsed
+            $script:UpdateCheckedAt = $now
+        }
+        return $parsed
+    } catch {
+        return $null
+    }
+}
+
+function Invoke-CheckAndUpdate {
+    Write-Host ""
+    Write-Tag ".." "正在检查上游仓库更新..." Yellow
+    $info = Get-UpstreamUpdateStatus -Force
+    if (-not $info -or -not $info.ok) {
+        $errMsg = if ($info -and $info.error) { $info.error } else { "无法获取上游更新信息，请检查网络连接或代理配置。" }
+        Write-Tag "!!" $errMsg Red
+        return
+    }
+
+    Write-Host ""
+    Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor Cyan
+    Write-Host ("│  上游仓库更新检查: {0,-45} │" -f "$($info.repo) ($($info.branch))") -ForegroundColor Cyan
+    Write-Host "└──────────────────────────────────────────────────────────────────┘" -ForegroundColor Cyan
+
+    $localVer = if ($info.local -and $info.local.short_sha) {
+        "$($info.local.short_sha) ($($info.local.updated_at))"
+    } elseif ($info.local -and $info.local.updated_at) {
+        "构建时间 $($info.local.updated_at)"
+    } else {
+        "未记录本地提交版本"
+    }
+    $remoteVer = if ($info.remote) {
+        "$($info.remote.short_sha) ($($info.remote.date_local))"
+    } else {
+        "未知"
+    }
+    Write-Tag "本地" $localVer Gray
+    Write-Tag "上游" $remoteVer Cyan
+
+    if ($info.has_update) {
+        Write-Tag "NEW" "检测到上游仓库有新版本可更新！" Yellow
+    } else {
+        Write-Tag "OK" "当前已是最新版本。" Green
+    }
+
+    if ($info.commits -and @($info.commits).Count -gt 0) {
+        Write-Host ""
+        $titleLabel = if ($info.has_update) { "─── 上游更新内容 ───" } else { "─── 上游最新提交 ───" }
+        Write-Host $titleLabel -ForegroundColor Cyan
+        foreach ($c in @($info.commits)) {
+            Write-Host ("  [{0}] {1}" -f $c.sha, $c.date) -ForegroundColor Yellow -NoNewline
+            $lines = @([string]$c.message -split "`r?`n")
+            Write-Host ("  {0}" -f $lines[0]) -ForegroundColor White
+            for ($li = 1; $li -lt $lines.Count; $li++) {
+                if (-not [string]::IsNullOrWhiteSpace($lines[$li])) {
+                    Write-Host ("      {0}" -f $lines[$li]) -ForegroundColor Gray
+                }
+            }
+        }
+    }
+
+    if ($info.changed_files -and @($info.changed_files).Count -gt 0) {
+        Write-Host ""
+        Write-Host ("─── 涉及变动文件（共 {0} 项）───" -f @($info.changed_files).Count) -ForegroundColor Cyan
+        $shown = 0
+        foreach ($f in @($info.changed_files)) {
+            if ($shown -ge 20) {
+                Write-Host ("  ... 其余 {0} 项已省略" -f (@($info.changed_files).Count - 20)) -ForegroundColor DarkGray
+                break
+            }
+            $stColor = switch ($f.status) {
+                "added"   { "Green" }
+                "removed" { "Red" }
+                default   { "Gray" }
+            }
+            Write-Host ("  [{0,-8}] {1}" -f $f.status, $f.filename) -ForegroundColor $stColor
+            $shown++
+        }
+    }
+
+    Write-Host ""
+    if ($info.has_update) {
+        $ans = (Read-Host "是否立即下载并更新到本地？（保留 data/ 账号数据与 config.yaml）[Y/n]").Trim().ToLower()
+        if ($ans -ne "" -and $ans -ne "y" -and $ans -ne "yes") {
+            Write-Tag "提示" "已取消本次更新。" Gray
+            return
+        }
+    } else {
+        $ans = (Read-Host "当前已是最新，是否仍要强制从上游重新同步代码？[y/N]").Trim().ToLower()
+        if ($ans -ne "y" -and $ans -ne "yes") {
+            return
+        }
+    }
+
+    Write-Tag ".." "正在停止网关服务以安全替换文件..." Yellow
+    Stop-GatewayProcess
+    Start-Sleep -Seconds 1
+
+    Write-Tag ".." "正在下载并应用上游更新包..." Yellow
+    try {
+        $applyRaw = & $PyExe $UpdaterPy apply --root $Root 2>&1
+        $applyJoined = ($applyRaw -join "`n").Trim()
+        $applyRes = $null
+        try {
+            $applyRes = $applyJoined | ConvertFrom-Json
+        } catch {}
+
+        if (-not $applyRes -or -not $applyRes.ok) {
+            $errDetail = if ($applyRes -and $applyRes.error) { $applyRes.error } else { $applyJoined }
+            Write-Tag "!!" "更新失败: $errDetail" Red
+            Start-GatewayProcess | Out-Null
+            return
+        }
+
+        Write-Tag "OK" ("更新完成！共更新 {0} 个文件，已自动保留 {1} 项本地数据/配置（版本: {2}）" -f $applyRes.updated_count, $applyRes.skipped_count, $applyRes.remote.short_sha) Green
+        if ($applyRes.failed_files -and @($applyRes.failed_files).Count -gt 0) {
+            Write-Tag "!!" ("以下文件被其他进程占用未能替换，可关闭相关进程后重试: {0}" -f (@($applyRes.failed_files) -join ", ")) Yellow
+        }
+        if ($applyRes.extension_updated) {
+            Write-Tag "提示" "检测到浏览器扩展文件有更新，请在 Edge/Chrome 扩展页点击「重新加载」使新版扩展生效。" Yellow
+        }
+        if ($applyRes.deps_updated) {
+            Write-Tag "提示" "检测到依赖清单有变化，如启动时报缺包可运行一次 install.bat 补齐依赖。" Yellow
+        }
+
+        # 清空缓存并刷新，让菜单中的 (new) 标志立即消失
+        $script:UpdateCache = $null
+        $script:UpdateCheckedAt = [datetime]::MinValue
+        Get-UpstreamUpdateStatus -Force -Fast | Out-Null
+    } catch {
+        Write-Tag "!!" "更新过程发生异常: $_" Red
+    }
+
+    Write-Tag ".." "正在重启网关服务使更新生效..." Yellow
+    Start-GatewayProcess -ForceRestart | Out-Null
 }
 
 function Get-LatestCodeTimestamp {
@@ -424,7 +610,7 @@ function Invoke-OpenPgAndSync {
     }
     Start-Sleep -Seconds 2
     try {
-        $res = Invoke-RestMethod -Uri $ExtTriggerUrl -Method Post -ContentType "application/json" -Body '{"open_browser":false,"force_tab":false,"reason":"powershell_startup"}' -TimeoutSec 12 -ErrorAction SilentlyContinue
+        $res = Invoke-Utf8Json -Uri $ExtTriggerUrl -Method "Post" -Body '{"open_browser":false,"force_tab":false,"reason":"powershell_startup"}' -TimeoutSec 12
         if ($res -and $res.ok) {
             Write-Tag "OK" ("PG Cookie 同步响应: {0}" -f $res.message) Green
         }
@@ -488,6 +674,8 @@ if ($prefs.consent -eq "accepted") {
 
 # ==================== 控制台交互菜单 ====================
 while ($true) {
+    $updStatus = Get-UpstreamUpdateStatus -Fast
+    $hasUpstreamUpdate = [bool]($updStatus -and $updStatus.ok -and $updStatus.has_update)
     Write-Host ""
     Write-Host "┌──────────────────────────────────────────────────────────────────┐" -ForegroundColor DarkCyan
     Write-Host "│  aistudio-api 引导菜单（日常管理请在 Web 控制台操作）              │" -ForegroundColor DarkCyan
@@ -501,6 +689,12 @@ while ($true) {
     Write-Host "  7  查看后端最近运行日志 (gateway.log)"
     Write-Host "  8  停止网关服务"
     Write-Host "  9  重启网关服务（更新代码或前端后使生效）"
+    Write-Host " 10  检查更新" -NoNewline
+    if ($hasUpstreamUpdate) {
+        Write-Host "（new）" -ForegroundColor Yellow
+    } else {
+        Write-Host ""
+    }
     Write-Host "  0  退出（停止本窗口拉起的服务）"
     $choice = (Read-Host "选择").Trim()
 
@@ -559,6 +753,9 @@ while ($true) {
         }
         "9" {
             Start-GatewayProcess -ForceRestart | Out-Null
+        }
+        "10" {
+            Invoke-CheckAndUpdate
         }
         "0" {
             Stop-GatewayProcess

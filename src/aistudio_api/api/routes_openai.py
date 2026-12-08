@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -164,20 +163,6 @@ EMPTY_FALLBACK_TEXT = (
 
 _EMPTY_RECOVERY_ROUNDS = 2
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 1.0
-_STREAM_IDLE_TIMEOUT_SECONDS = 180.0
-
-
-def _effective_stream_idle_timeout_seconds() -> float:
-    """流式/假流式上游无响应超时阈值（秒），超时后主动中断并通知前端停止等待。"""
-    raw = os.getenv("AISTUDIO_STREAM_IDLE_TIMEOUT")
-    if raw is not None and raw.strip():
-        try:
-            val = float(raw.strip())
-            if val > 0:
-                return val
-        except ValueError:
-            pass
-    return _STREAM_IDLE_TIMEOUT_SECONDS
 
 
 def _format_stream_failure_notice(
@@ -277,8 +262,6 @@ def _build_stream_response(
         client_disconnected = False
         sse_iter = _sse_json(gemini_response)
         pending_next: asyncio.Task[dict[str, Any]] | None = None
-        idle_timeout = _effective_stream_idle_timeout_seconds()
-        last_activity = time.monotonic()
         try:
             while True:
                 if pending_next is None:
@@ -290,11 +273,6 @@ def _build_stream_response(
                     if request is not None and await request.is_disconnected():
                         client_disconnected = True
                         break
-                    if time.monotonic() - last_activity >= idle_timeout:
-                        stream_failure = TimeoutError(
-                            f"模型响应超时（超过 {int(idle_timeout)} 秒未收到上游数据），已主动中断本次调用，请重试。"
-                        )
-                        break
                     # 对齐 uncut-bridge：每秒发送空 JSON 增量保持客户端计时与连接活跃，同时 1s 内感知停止/重生成
                     yield _keepalive_sse()
                     continue
@@ -304,7 +282,6 @@ def _build_stream_response(
                     event = task.result()
                 except StopAsyncIteration:
                     break
-                last_activity = time.monotonic()
                 if "error" in event:
                     err = (
                         event.get("error")
@@ -547,9 +524,6 @@ async def _fake_stream_response(
 
     async def event_stream() -> AsyncGenerator[str, None]:
         role_sent = False
-        idle_timeout = _effective_stream_idle_timeout_seconds()
-        started_mono = time.monotonic()
-        timed_out_exc: TimeoutError | None = None
         try:
             while not gen_task.done():
                 await asyncio.wait(
@@ -558,12 +532,6 @@ async def _fake_stream_response(
                 if not gen_task.done():
                     if request is not None and await request.is_disconnected():
                         return
-                    if time.monotonic() - started_mono >= idle_timeout:
-                        timed_out_exc = TimeoutError(
-                            f"模型响应超时（超过 {int(idle_timeout)} 秒未返回结果），已主动中断本次调用，请重试。"
-                        )
-                        await _close_generation_task(gen_task)
-                        break
                     yield _sse(
                         make_chunk(
                             chunk_id=chunk_id,
@@ -578,8 +546,6 @@ async def _fake_stream_response(
                     )
                     role_sent = True
             try:
-                if timed_out_exc is not None:
-                    raise timed_out_exc
                 resp = await gen_task
                 content = gemini_response_to_openai(
                     resp, requested_model=requested_model

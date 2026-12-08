@@ -173,13 +173,18 @@ async def _ensure_authorization_header(
     return clean_headers
 
 
+_UNSET_PROXY: object = object()
+
+
 class HTTPStreamTransport:
     """Direct HTTP streaming and non-streaming transport layer."""
 
     def __init__(self, proxy_url: str | None = None, timeout: float = 900.0) -> None:
-        self.proxy_url = proxy_url or settings.proxy_url
+        self._explicit_proxy_url = proxy_url
+        self.proxy_url = proxy_url if proxy_url is not None else settings.proxy_url
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
+        self._client_proxy: object = _UNSET_PROXY
 
     async def close(self) -> None:
         if self._client is not None and not self._client.is_closed:
@@ -202,7 +207,26 @@ class HTTPStreamTransport:
         logger.debug("已丢弃连接池: %s", reason)
 
     async def _get_client(self) -> httpx.AsyncClient:
+        effective_proxy = (
+            self._explicit_proxy_url
+            if self._explicit_proxy_url is not None
+            else settings.proxy_url
+        )
+        self.proxy_url = effective_proxy
+        if (
+            self._client is not None
+            and not self._client.is_closed
+            and self._client_proxy is not _UNSET_PROXY
+            and effective_proxy != self._client_proxy
+        ):
+            logger.info(
+                "检测到代理变更: %s -> %s，自动重建 HTTP 连接池",
+                self._client_proxy or "直连/TUN",
+                effective_proxy or "直连/TUN",
+            )
+            await self._drop_client("proxy_changed")
         if self._client is None or self._client.is_closed:
+            self._client_proxy = effective_proxy
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     timeout=None,
@@ -211,7 +235,7 @@ class HTTPStreamTransport:
                     write=60.0,
                     pool=20.0,
                 ),
-                proxy=self.proxy_url,
+                proxy=effective_proxy,
                 http2=_http2_enabled(),
                 limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
             )

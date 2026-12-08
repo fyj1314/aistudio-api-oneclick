@@ -1,0 +1,149 @@
+"""Unit tests for scripts/updater.py upstream check and safe self-update."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+
+def _load_updater_module():
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "updater.py"
+    spec = importlib.util.spec_from_file_location("aistudio_updater", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_archive_zip(files: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, content in files.items():
+            zf.writestr(f"aistudio-api-oneclick-save/{rel}", content)
+    return buf.getvalue()
+
+
+def test_check_update_detects_new_commit_and_lists_changes(tmp_path: Path) -> None:
+    updater = _load_updater_module()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "update_state.json").write_text(
+        json.dumps({"commit_sha": "1111111aaaaaaa"}), encoding="utf-8"
+    )
+
+    commits_payload = [
+        {
+            "sha": "2222222bbbbbbb",
+            "commit": {
+                "message": "feat: add new feature\n\ndetails here",
+                "committer": {"date": "2026-12-08T08:00:00Z"},
+            },
+        },
+        {
+            "sha": "1111111aaaaaaa",
+            "commit": {
+                "message": "chore: previous commit",
+                "committer": {"date": "2026-12-07T08:00:00Z"},
+            },
+        },
+    ]
+    compare_payload = {
+        "files": [
+            {"status": "modified", "filename": "scripts/launcher.ps1"},
+            {"status": "added", "filename": "scripts/updater.py"},
+        ]
+    }
+
+    def fake_get_json(url: str, *, timeout: float = 8.0):
+        if "/compare/" in url:
+            return compare_payload
+        return commits_payload
+
+    with patch.object(updater, "_http_get_json", side_effect=fake_get_json):
+        res = updater.check_upstream_update(
+            tmp_path, repo="sitingge/aistudio-api-oneclick", branch="save"
+        )
+
+    assert res["ok"] is True
+    assert res["has_update"] is True
+    assert res["remote"]["short_sha"] == "2222222"
+    assert len(res["commits"]) == 1
+    assert "add new feature" in res["commits"][0]["message"]
+    assert len(res["changed_files"]) == 2
+
+
+def test_check_update_reports_up_to_date_when_sha_matches(tmp_path: Path) -> None:
+    updater = _load_updater_module()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "update_state.json").write_text(
+        json.dumps({"commit_sha": "2222222bbbbbbb"}), encoding="utf-8"
+    )
+
+    commits_payload = [
+        {
+            "sha": "2222222bbbbbbb",
+            "commit": {
+                "message": "feat: latest",
+                "committer": {"date": "2026-12-08T08:00:00Z"},
+            },
+        }
+    ]
+    with patch.object(updater, "_http_get_json", return_value=commits_payload):
+        res = updater.check_upstream_update(
+            tmp_path,
+            repo="sitingge/aistudio-api-oneclick",
+            branch="save",
+            include_files=False,
+        )
+
+    assert res["ok"] is True
+    assert res["has_update"] is False
+
+
+def test_apply_update_preserves_user_data_and_records_state(tmp_path: Path) -> None:
+    updater = _load_updater_module()
+    (tmp_path / "data" / "accounts").mkdir(parents=True)
+    (tmp_path / "data" / "accounts" / "secret.json").write_text("my-secret", encoding="utf-8")
+    (tmp_path / "config.yaml").write_text("api_keys: [my-key]\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("old-code", encoding="utf-8")
+
+    archive = _make_archive_zip(
+        {
+            "src/app.py": "new-code",
+            "extension/background.js": "// v2.1.2",
+            "config.yaml": "api_keys: []\n",
+            "data/accounts/secret.json": "overwritten",
+            "waa-signer/.deps/keep.txt": "should-skip",
+        }
+    )
+
+    res = updater.apply_upstream_update(
+        tmp_path,
+        repo="sitingge/aistudio-api-oneclick",
+        branch="save",
+        archive_bytes=archive,
+        remote_override={
+            "commit_sha": "3333333ccccccc",
+            "short_sha": "3333333",
+            "date_iso": "2026-12-08T09:00:00Z",
+            "date_local": "2026-12-08 17:00:00",
+            "message": "feat: release",
+        },
+    )
+
+    assert res["ok"] is True
+    assert res["updated_count"] == 2
+    assert res["extension_updated"] is True
+    assert (tmp_path / "src" / "app.py").read_text(encoding="utf-8") == "new-code"
+    assert (tmp_path / "extension" / "background.js").read_text(encoding="utf-8") == "// v2.1.2"
+    # User secrets and config must remain untouched
+    assert (tmp_path / "data" / "accounts" / "secret.json").read_text(encoding="utf-8") == "my-secret"
+    assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == "api_keys: [my-key]\n"
+    assert not (tmp_path / "waa-signer" / ".deps" / "keep.txt").exists()
+
+    saved = json.loads((tmp_path / "data" / "update_state.json").read_text(encoding="utf-8"))
+    assert saved["commit_sha"] == "3333333ccccccc"

@@ -82,6 +82,7 @@ class LocalSignerProcess:
         self._ready_future: asyncio.Future[dict[str, object]] | None = None
         self._stdout_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._active_proxy: str | None = None
 
     def _resolve_binary(self) -> Path:
         return self._binary_path or signer_binary_path()
@@ -98,16 +99,19 @@ class LocalSignerProcess:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    def _build_command(self, bin_path: Path) -> list[str]:
+    def _build_command(
+        self, bin_path: Path, *, proxy_override: str | None = None
+    ) -> list[str]:
+        from aistudio_api.config import get_current_proxy_url
+
         root_dir = _repo_root()
         state_dir = root_dir / "data" / "waa_workers"
         state_dir.mkdir(parents=True, exist_ok=True)
         cmd = [str(bin_path), "-state-dir", str(state_dir)]
         proxy = (
-            os.getenv("AISTUDIO_PROXY")
-            or os.getenv("HTTPS_PROXY")
-            or os.getenv("https_proxy")
-            or ""
+            proxy_override
+            if proxy_override is not None
+            else (get_current_proxy_url() or "")
         ).strip()
         if proxy:
             cmd.extend(["-proxy", proxy])
@@ -120,12 +124,22 @@ class LocalSignerProcess:
         return cmd
 
     async def ensure_started(self) -> None:
-        """Start the local waa-signer IPC child process if not already running."""
+        """Start the local waa-signer IPC child process if not already running (auto-restarts on proxy switch)."""
+        from aistudio_api.config import get_current_proxy_url
+
         loop = self._ensure_loop_primitives()
         assert self._start_lock is not None
         async with self._start_lock:
+            current_proxy = (get_current_proxy_url() or "").strip() or None
             if self.is_running:
-                return
+                if current_proxy == self._active_proxy:
+                    return
+                logger.info(
+                    "检测到代理变更: %s -> %s，自动重启 waa-signer 以切换新代理",
+                    self._active_proxy or "直连/TUN",
+                    current_proxy or "直连/TUN",
+                )
+                await self.stop()
 
             bin_path = self._resolve_binary()
             if not (
@@ -134,7 +148,8 @@ class LocalSignerProcess:
             ):
                 raise TransportError(_missing_binary_message(bin_path))
 
-            cmd = self._build_command(bin_path)
+            cmd = self._build_command(bin_path, proxy_override=current_proxy or "")
+            self._active_proxy = current_proxy
             child_env = os.environ.copy()
             if sys.platform != "win32":
                 if not child_env.get("SSL_CERT_FILE"):
@@ -172,7 +187,10 @@ class LocalSignerProcess:
             else:
                 popen_kwargs["preexec_fn"] = _set_parent_death_signal
 
-            logger.info("启动本地 WAA IPC 签名进程: %s", bin_path)
+            proxy_hint = (
+                cmd[cmd.index("-proxy") + 1] if "-proxy" in cmd else "直连/TUN"
+            )
+            logger.info("启动本地 WAA IPC 签名进程: %s (proxy=%s)", bin_path, proxy_hint)
             self._ready_future = loop.create_future()
             self._pending.clear()
             self._proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)  # type: ignore[arg-type]
@@ -348,6 +366,7 @@ class LocalSignerProcess:
         self._stdout_task = None
         self._stderr_task = None
         self._ready_future = None
+        self._active_proxy = None
         for fut in list(self._pending.values()):
             if not fut.done():
                 fut.cancel()
